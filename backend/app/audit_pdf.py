@@ -42,6 +42,7 @@ from .simulator import (
     _evaluate_checks,
     _extract_metrics_from_bundle,
     _normalize_verdict,
+    format_inr,
     parse_policy_parameters,
 )
 from .vector_client import vector_client
@@ -83,10 +84,10 @@ NODE_HEX = {
 
 
 def _esc(val: Any, fallback: str = "—") -> str:
-    """Escape text safely for ReportLab Paragraph XML."""
+    """Escape text safely for ReportLab Paragraph XML and WinAnsi Helvetica."""
     if val is None:
         return fallback
-    text = str(val).strip()
+    text = str(val).strip().replace("₹", "INR ")
     if not text or text.lower() in ("none", "null", "undefined"):
         return fallback
     return escape(text)
@@ -156,7 +157,7 @@ def _extract_plain_summary_fallback(
         f"This {category_clean} case involving {entity_label} resulted in a verdict of {verdict}."
     ]
     if amount and amount > 0:
-        parts.append(f"The evaluated transaction/exposure amount was ${amount:,.0f}.")
+        parts.append(f"The evaluated transaction/exposure amount was {format_inr(amount, prefix='INR ')}.")
     if risk_score is not None:
         parts.append(f"Customer risk profile scored {risk_score:.2f} (0.00 low to 1.00 high).")
     if decision.get("is_human_override") and decision.get("human_decision"):
@@ -315,7 +316,7 @@ def build_audit_dossier_data(
         if props.get("account_number"):
             detail_bits.append(f"Acct {props['account_number']}")
         if props.get("balance") is not None:
-            detail_bits.append(f"Balance ${float(props['balance']):,.2f}")
+            detail_bits.append(f"Balance {format_inr(float(props['balance']), prefix='INR ')}")
         if props.get("risk_tier"):
             detail_bits.append(f"Tier: {props['risk_tier']}")
         if props.get("sanctions_status"):
@@ -339,7 +340,7 @@ def build_audit_dossier_data(
         if props.get("account_type"):
             detail_bits.append(str(props["account_type"]).title())
         if props.get("balance") is not None:
-            detail_bits.append(f"Balance ${float(props['balance']):,.2f}")
+            detail_bits.append(f"Balance {format_inr(float(props['balance']), prefix='INR ')}")
         if props.get("risk_tier"):
             detail_bits.append(f"Risk Tier: {props['risk_tier']}")
         if props.get("status"):
@@ -421,7 +422,7 @@ def build_audit_dossier_data(
     for extra_pol in candidate_policies[1:4]:
         ep, _ = parse_policy_parameters(extra_pol)
         thresh_txt = (
-            f"Limit <= ${ep['monetary_threshold']:,.0f}"
+            f"Limit <= {format_inr(ep['monetary_threshold'], prefix='INR ')}"
             if ep.get("monetary_threshold")
             else f"Risk <= {ep.get('max_risk_score', 0.65):.2f}"
         )
@@ -555,7 +556,7 @@ def build_audit_dossier_data(
                 "finding": (
                     f"Baseline customer risk score {metrics['customer_risk_score']:.2f}; "
                     f"{metrics['open_alerts_count']} unresolved alert(s); "
-                    f"exposure ${metrics['requested_amount']:,.0f}."
+                    f"exposure {format_inr(metrics['requested_amount'], prefix='INR ')}."
                 ),
             }
         )

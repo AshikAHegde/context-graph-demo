@@ -140,7 +140,9 @@ function getNodeCaption(node: GraphNode): string {
     const txnType =
       typeof props.type === "string" && props.type.trim() ? props.type : "txn";
     if (typeof props.amount === "number") {
-      caption = `${txnType} $${props.amount.toLocaleString()}`;
+      const symbol = props.currency === "USD" ? "$" : "₹";
+      const locale = props.currency === "USD" ? "en-US" : "en-IN";
+      caption = `${txnType} ${symbol}${props.amount.toLocaleString(locale)}`;
     } else {
       caption = (props.transaction_id as string) || txnType;
     }

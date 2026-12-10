@@ -489,10 +489,10 @@ export function SimulatorDrawer({
   }, [backtestResult, flipFilter]);
 
   const maxSliderAmount = useMemo(() => {
-    const base = caseContext?.baseline_inputs.requested_amount || 25000;
+    const base = caseContext?.baseline_inputs.requested_amount || 100000;
     const polLimit =
-      caseContext?.primary_policy.parameters.monetary_threshold || 25000;
-    return Math.max(100000, Math.round(Math.max(base, polLimit) * 2.5));
+      caseContext?.primary_policy.parameters.monetary_threshold || 250000;
+    return Math.max(500000, Math.round(Math.max(base, polLimit) * 2.5));
   }, [caseContext]);
 
   const currentRiskInfo = useMemo(
@@ -681,8 +681,10 @@ export function SimulatorDrawer({
                           <Text fontSize="xs" color="var(--muted)">
                             Standard company limit:{" "}
                             <strong style={{ color: "var(--text)" }}>
-                              $
-                              {caseContext.primary_policy.parameters.monetary_threshold.toLocaleString()}
+                              ₹
+                              {caseContext.primary_policy.parameters.monetary_threshold.toLocaleString(
+                                "en-IN",
+                              )}
                             </strong>
                           </Text>
                         ) : null}
@@ -949,7 +951,7 @@ export function SimulatorDrawer({
                               setCaseInputs({
                                 ...caseInputs,
                                 requested_amount: Math.round(
-                                  (caseContext?.baseline_inputs.requested_amount || 10000) * 0.5,
+                                  (caseContext?.baseline_inputs.requested_amount || 100000) * 0.5,
                                 ),
                               })
                             }
@@ -1020,13 +1022,13 @@ export function SimulatorDrawer({
                               </Box>
                               <HStack gap={1.5}>
                                 <Text fontSize="xs" color="var(--muted)">
-                                  $
+                                  ₹
                                 </Text>
                                 <input
                                   type="number"
                                   value={caseInputs.requested_amount}
                                   min={0}
-                                  step={500}
+                                  step={5000}
                                   onChange={(e) =>
                                     setCaseInputs({
                                       ...caseInputs,
@@ -1053,7 +1055,7 @@ export function SimulatorDrawer({
                               type="range"
                               min={0}
                               max={maxSliderAmount}
-                              step={250}
+                              step={5000}
                               value={Math.min(maxSliderAmount, caseInputs.requested_amount)}
                               onChange={(e) =>
                                 setCaseInputs({
@@ -1597,10 +1599,10 @@ export function SimulatorDrawer({
                               const next: PolicyParameters = {
                                 ...policyParams,
                                 monetary_threshold: Math.max(
-                                  1000,
+                                  5000,
                                   Math.round(
                                     (selectedPolicy.baseline_parameters
-                                      .monetary_threshold || 20000) * 0.5,
+                                      .monetary_threshold || 100000) * 0.5,
                                   ),
                                 ),
                                 max_risk_score: Math.max(
@@ -1628,7 +1630,7 @@ export function SimulatorDrawer({
                                 ...policyParams,
                                 monetary_threshold: Math.round(
                                   (selectedPolicy.baseline_parameters
-                                    .monetary_threshold || 20000) * 2,
+                                    .monetary_threshold || 100000) * 2,
                                 ),
                                 max_risk_score: Math.min(
                                   0.95,
@@ -1659,21 +1661,21 @@ export function SimulatorDrawer({
                           <HStack justify="space-between" mb={1} flexWrap="wrap" gap={2}>
                             <Box>
                               <Text fontSize="xs" fontWeight="700">
-                                Maximum Amount Allowed ($)
+                                Maximum Amount Allowed (₹)
                               </Text>
                               <Text fontSize="11px" color="var(--muted)">
-                                Currently: $
+                                Currently: ₹
                                 {(
                                   selectedPolicy.baseline_parameters
                                     .monetary_threshold || 0
-                                ).toLocaleString()}
+                                ).toLocaleString("en-IN")}
                               </Text>
                             </Box>
                             <input
                               type="number"
                               value={policyParams.monetary_threshold ?? 0}
                               min={0}
-                              step={1000}
+                              step={5000}
                               onChange={(e) =>
                                 setPolicyParams({
                                   ...policyParams,
@@ -1684,7 +1686,7 @@ export function SimulatorDrawer({
                                 })
                               }
                               style={{
-                                width: "115px",
+                                width: "125px",
                                 padding: "4px 8px",
                                 borderRadius: "6px",
                                 background: "var(--surface)",
@@ -1697,16 +1699,16 @@ export function SimulatorDrawer({
                           </HStack>
                           <input
                             type="range"
-                            min={1000}
+                            min={5000}
                             max={Math.max(
-                              150000,
+                              1000000,
                               Math.round(
                                 (selectedPolicy.baseline_parameters
-                                  .monetary_threshold || 25000) * 2.5,
+                                  .monetary_threshold || 250000) * 2.5,
                               ),
                             )}
-                            step={500}
-                            value={policyParams.monetary_threshold ?? 10000}
+                            step={5000}
+                            value={policyParams.monetary_threshold ?? 100000}
                             onChange={(e) =>
                               setPolicyParams({
                                 ...policyParams,
@@ -2070,7 +2072,7 @@ export function SimulatorDrawer({
                                       </Badge>
                                     </HStack>
                                     <Text fontSize="11px" color="var(--muted)">
-                                      ${fc.requested_amount.toLocaleString()} · Risk{" "}
+                                      ₹{fc.requested_amount.toLocaleString("en-IN")} · Risk{" "}
                                       {Math.round(fc.customer_risk_score * 100)}%
                                     </Text>
                                   </HStack>

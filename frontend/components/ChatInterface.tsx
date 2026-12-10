@@ -485,30 +485,34 @@ export function ChatInterface({
               </Text>
               <VStack className="chat-suggestions" align="start" mt={3} gap={1}>
                 <SuggestionChip
-                  text="Should we approve a credit limit increase for Jessica Norris? She's requesting a $25,000 limit increase."
+                  text="Should we approve a ₹4,50,000 personal loan for Aarav Sharma? What do his past records say?"
                   onClick={() =>
                     setInput(
-                      "Should we approve a credit limit increase for Jessica Norris? She's requesting a $25,000 limit increase.",
+                      "Should we approve a ₹4,50,000 personal loan for Aarav Sharma? What do his past records say?",
                     )
                   }
                 />
                 <SuggestionChip
-                  text="Search for customer John Walsh"
-                  onClick={() => setInput("Search for customer John Walsh")}
-                />
-                <SuggestionChip
-                  text="A customer wants to make a $15,000 wire transfer. What policies apply and are there similar past decisions?"
+                  text="Show me Ashik Hegde's profile, bank accounts, and past decisions"
                   onClick={() =>
                     setInput(
-                      "A customer wants to make a $15,000 wire transfer. What policies apply and are there similar past decisions?",
+                      "Show me Ashik Hegde's profile, bank accounts, and past decisions",
                     )
                   }
                 />
                 <SuggestionChip
-                  text="We need to override the trading limit for Katherine Miller. Find precedents for similar exceptions."
+                  text="Priya Nair wants to send ₹1,65,000 via UPI late at night. Should we allow or hold it?"
                   onClick={() =>
                     setInput(
-                      "We need to override the trading limit for Katherine Miller. Find precedents for similar exceptions.",
+                      "Priya Nair wants to send ₹1,65,000 via UPI late at night. Should we allow or hold it?",
+                    )
+                  }
+                />
+                <SuggestionChip
+                  text="Vikram Patel applied for a ₹12,50,000 business loan. Check if any rules block it and what precedents exist."
+                  onClick={() =>
+                    setInput(
+                      "Vikram Patel applied for a ₹12,50,000 business loan. Check if any rules block it and what precedents exist.",
                     )
                   }
                 />

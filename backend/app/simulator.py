@@ -48,6 +48,24 @@ def _parse_number(raw: str) -> Optional[float]:
         return None
 
 
+def format_inr(value: float, prefix: str = "₹") -> str:
+    """Format a numeric amount using Indian numbering commas (e.g. ₹10,00,000)."""
+    sign = "-" if value < 0 else ""
+    n = int(round(abs(float(value or 0.0))))
+    s = str(n)
+    if len(s) <= 3:
+        return f"{sign}{prefix}{s}"
+    last3 = s[-3:]
+    rest = s[:-3]
+    groups = []
+    while len(rest) > 2:
+        groups.append(rest[-2:])
+        rest = rest[:-2]
+    if rest:
+        groups.append(rest)
+    return f"{sign}{prefix}{','.join(reversed(groups))},{last3}"
+
+
 def parse_policy_parameters(policy: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """
     Extract normalized PolicyParameters from a Neo4j :Policy node's
@@ -81,13 +99,13 @@ def parse_policy_parameters(policy: dict[str, Any]) -> tuple[dict[str, Any], lis
         val = _parse_number(str(parsed_rules["threshold"]))
         if val is not None:
             monetary_threshold = val
-            notes.append(f"Monetary threshold ${val:,.0f} parsed from Neo4j threshold_rules.")
+            notes.append(f"Monetary limit {format_inr(val)} parsed from Neo4j policy rules.")
 
     if "monetary_threshold" in parsed_rules and parsed_rules["monetary_threshold"] is not None:
         val = _parse_number(str(parsed_rules["monetary_threshold"]))
         if val is not None:
             monetary_threshold = val
-            notes.append(f"Monetary threshold ${val:,.0f} parsed from Neo4j threshold_rules.")
+            notes.append(f"Monetary limit {format_inr(val)} parsed from Neo4j policy rules.")
 
     if "max_risk_score" in parsed_rules and parsed_rules["max_risk_score"] is not None:
         max_risk_score = float(parsed_rules["max_risk_score"])
@@ -102,28 +120,28 @@ def parse_policy_parameters(policy: dict[str, Any]) -> tuple[dict[str, Any], lis
 
     # Fallback description parsing for custom domain policies with null threshold_rules
     if monetary_threshold is None and desc:
-        m = re.search(r"(?:[$₹]|USD\s*|INR\s*)([\d,]+(?:\.\d+)?)", desc)
+        m = re.search(r"(?:[₹$]|INR\s*|Rs\.?\s*|USD\s*)([\d,]+(?:\.\d+)?)", desc, re.I)
         if m:
             val = _parse_number(m.group(1))
             if val is not None and val >= 100:
                 monetary_threshold = val
-                notes.append(f"Monetary limit ({val:,.0f}) inferred from policy description.")
+                notes.append(f"Monetary limit ({format_inr(val)}) inferred from policy description.")
 
     if desc:
         cibil = re.search(r"(?:CIBIL|credit\s*score)\s*(?:>=|>|of|at least)?\s*(\d{3})", desc, re.I)
         if cibil:
             min_credit_score = int(cibil.group(1))
-            notes.append(f"Minimum credit score {min_credit_score} parsed from description.")
-        dti = re.search(r"DTI\s*(?:<=|<|below|under)?\s*(\d+(?:\.\d+)?)\s*%", desc, re.I)
+            notes.append(f"Minimum CIBIL / credit score {min_credit_score} parsed from description.")
+        dti = re.search(r"(?:DTI|EMI)\s*(?:<=|<|below|under)?\s*(\d+(?:\.\d+)?)\s*%", desc, re.I)
         if dti:
             max_dti_percent = float(dti.group(1))
-            notes.append(f"Max DTI {max_dti_percent:.0f}% parsed from description.")
+            notes.append(f"Max monthly EMI / debt limit {max_dti_percent:.0f}% parsed from description.")
 
     if monetary_threshold is None:
-        # Sensible sandbox default so users can test threshold sensitivity on every policy
-        monetary_threshold = 25000.0 if category in ("credit", "trading", "compliance") else 10000.0
+        # Sensible INR sandbox default so users can test threshold sensitivity on every policy
+        monetary_threshold = 250000.0 if category in ("credit", "trading", "compliance") else 100000.0
         notes.append(
-            f"No numeric limit stored on '{name}'; initialized sandbox baseline to ${monetary_threshold:,.0f}."
+            f"No numeric limit stored on '{name}'; initialized sandbox baseline to {format_inr(monetary_threshold)}."
         )
 
     return (
@@ -170,17 +188,17 @@ def _extract_metrics_from_bundle(
     if requested_amount is None and reasoning:
         # Prefer limit/transfer/loan numbers over annual income (/year)
         focused = re.search(
-            r"(?:transfer|limit(?:\s+increase)?(?:\s+to)?|loan|amount|wire|exposure|transaction)"
-            r"[^.\n$₹]{0,30}(?:[$₹]|USD\s*|INR\s*)([\d,]+(?:\.\d+)?)",
+            r"(?:transfer|limit(?:\s+increase)?(?:\s+to)?|loan|amount|wire|exposure|transaction|payment|refund)"
+            r"[^.\n$₹]{0,30}(?:[₹$]|INR\s*|Rs\.?\s*|USD\s*)([\d,]+(?:\.\d+)?)",
             reasoning,
             re.I,
         )
         if focused:
             requested_amount = _parse_number(focused.group(1))
         else:
-            for m in re.finditer(r"(?:[$₹]|USD\s*|INR\s*)([\d,]+(?:\.\d+)?)", reasoning):
+            for m in re.finditer(r"(?:[₹$]|INR\s*|Rs\.?\s*|USD\s*)([\d,]+(?:\.\d+)?)", reasoning, re.I):
                 tail = reasoning[m.end() : m.end() + 12].lower()
-                if "/year" in tail or "per year" in tail or "annual" in tail:
+                if "/year" in tail or "per year" in tail or "annual" in tail or "/month" in tail:
                     continue
                 val = _parse_number(m.group(1))
                 if val is not None:
@@ -201,14 +219,14 @@ def _extract_metrics_from_bundle(
         if all_accounts and all_accounts[0].get("balance") is not None:
             bal = float(all_accounts[0]["balance"])
             # Indicative transaction exposure derived conservatively when no explicit amount exists
-            requested_amount = round(min(max(bal * 0.35, 2500.0), 120000.0), 2)
+            requested_amount = round(min(max(bal * 0.35, 15000.0), 1200000.0), 2)
             assumptions.append(
-                f"No explicit transaction amount on decision; derived indicative exposure (${requested_amount:,.0f}) from linked account balance."
+                f"No explicit transaction amount on decision; estimated {format_inr(requested_amount)} from linked account balance."
             )
         else:
-            requested_amount = 15000.0 if category in ("credit", "trading", "compliance") else 5000.0
+            requested_amount = 150000.0 if category in ("credit", "trading", "compliance") else 50000.0
             assumptions.append(
-                f"No explicit transaction amount stored on node; defaulted baseline to ${requested_amount:,.0f} for sensitivity testing."
+                f"No explicit amount stored on node; started with {format_inr(requested_amount)} so you can test changes."
             )
 
     # 2. Customer Risk Score & Account Tier
@@ -326,10 +344,10 @@ def _evaluate_checks(
                     "rule_id": "monetary_threshold",
                     "label": "Monetary Limit Check",
                     "policy_name": policy_name,
-                    "threshold_display": f"<= ${mon_thresh:,.0f}",
-                    "actual_display": f"${amount:,.0f}",
+                    "threshold_display": f"<= {format_inr(mon_thresh)}",
+                    "actual_display": format_inr(amount),
                     "status": "pass",
-                    "detail": f"Amount (${amount:,.0f}) is within the ${mon_thresh:,.0f} policy threshold.",
+                    "detail": f"Amount ({format_inr(amount)}) is within the {format_inr(mon_thresh)} policy limit.",
                 }
             )
         elif amount <= mon_thresh * 1.5:
@@ -339,10 +357,10 @@ def _evaluate_checks(
                     "rule_id": "monetary_threshold",
                     "label": "Monetary Limit Check",
                     "policy_name": policy_name,
-                    "threshold_display": f"<= ${mon_thresh:,.0f}",
-                    "actual_display": f"${amount:,.0f}",
+                    "threshold_display": f"<= {format_inr(mon_thresh)}",
+                    "actual_display": format_inr(amount),
                     "status": "warn",
-                    "detail": f"Amount (${amount:,.0f}) exceeds ${mon_thresh:,.0f} threshold (enhanced review required).",
+                    "detail": f"Amount ({format_inr(amount)}) is over the {format_inr(mon_thresh)} limit (needs extra check).",
                 }
             )
         else:
@@ -352,10 +370,10 @@ def _evaluate_checks(
                     "rule_id": "monetary_threshold",
                     "label": "Monetary Limit Check",
                     "policy_name": policy_name,
-                    "threshold_display": f"<= ${mon_thresh:,.0f}",
-                    "actual_display": f"${amount:,.0f}",
+                    "threshold_display": f"<= {format_inr(mon_thresh)}",
+                    "actual_display": format_inr(amount),
                     "status": "fail",
-                    "detail": f"Amount (${amount:,.0f}) exceeds 1.5x limit (${mon_thresh * 1.5:,.0f}) under {policy_name}.",
+                    "detail": f"Amount ({format_inr(amount)}) exceeds 1.5x limit ({format_inr(mon_thresh * 1.5)}) under {policy_name}.",
                 }
             )
 
@@ -849,7 +867,7 @@ def evaluate_case_what_if(
     causal_changes: list[str] = []
     if modified_inputs.get("requested_amount") != baseline_inputs.get("requested_amount"):
         causal_changes.append(
-            f"Requested amount adjusted from ${baseline_inputs['requested_amount']:,.0f} to ${modified_inputs['requested_amount']:,.0f}"
+            f"Amount changed from {format_inr(baseline_inputs['requested_amount'])} to {format_inr(modified_inputs['requested_amount'])}"
         )
     if modified_inputs.get("customer_risk_score") != baseline_inputs.get("customer_risk_score"):
         causal_changes.append(
@@ -1051,8 +1069,8 @@ def find_tipping_points(
             candidates.append(
                 {
                     "id": "reduce_amount",
-                    "title": f"Lower the amount to ${target_amt:,.0f} or less",
-                    "description": f"Reducing the amount by {pct}% (from ${base_amt:,.0f} to ${target_amt:,.0f}) keeps it safely inside the {policy_name} limit.",
+                    "title": f"Lower the amount to {format_inr(target_amt)} or less",
+                    "description": f"Reducing the amount by {pct}% (from {format_inr(base_amt)} to {format_inr(target_amt)}) keeps it safely inside the {policy_name} limit.",
                     "effort_score": round(pct / 100.0, 3),
                     "modified_inputs": {**base, "requested_amount": target_amt},
                 }
@@ -1154,7 +1172,7 @@ def find_tipping_points(
                     "id": "combined_mitigation",
                     "title": "Combined threshold + alert remediation",
                     "description": (
-                        f"Cap amount at ${combo['requested_amount']:,.0f}, resolve open alerts, clear risk flags, "
+                        f"Cap amount at {format_inr(combo['requested_amount'])}, resolve open alerts, clear risk flags, "
                         "and attach policy exception approval."
                     ),
                     "effort_score": 0.75,
@@ -1498,7 +1516,7 @@ def explain_policy_backtest(
 
     if selected_case:
         fallback = (
-            f"Case for {selected_case.get('entity_name', 'customer')} (${selected_case.get('requested_amount', 0):,.0f}, "
+            f"Case for {selected_case.get('entity_name', 'customer')} ({format_inr(selected_case.get('requested_amount', 0))}, "
             f"risk {selected_case.get('customer_risk_score', 0):.2f}) flipped {selected_case.get('flip_label', '')} "
             f"because of: {', '.join(selected_case.get('changed_rules') or ['updated threshold limits'])}."
         )
