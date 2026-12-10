@@ -48,6 +48,13 @@ Key pillars:
 ### 6. Clean Indian INR (`₹`) Sample Dataset
 - Seeded via `backend/scripts/generate_indian_data.py` (**283 nodes**, **599 relationships**): `25` People (e.g., *Ashik Hegde*, *Aarav Sharma*, *Priya Nair*, *Vikram Patel*), `10` Organizations, `6` Employees, `45` INR Accounts (`HDFC`, `SBI`, `ICICI`, `Zerodha`), `105` INR Transactions, `14` Alerts, `10` Support Tickets, `8` Indian Policies (*RBI Overseas Remittance & Student Fee Rule*, *KYC & Aadhaar/PAN Update Rule*, *Credit Card Limit Upgrade Rule*, etc.), and `60` plain-English decisions with causal chains and outcomes.
 
+### 7. Tamper-Evident Merkle-DAG & Zero-Knowledge Precedent Protocol *(prototype, unaudited crypto)*
+> **Security Notice:** The Merkle-DAG, Ed25519 signing, and secp256k1 Zero-Knowledge Proof modules (`backend/app/crypto_merkle.py`, `backend/app/zk_prover.py`) are **prototype, unaudited crypto** for research and demonstration only.
+
+- **Frozen Snapshots & Fixed-Width Merkle-DAG (`:DecisionSnapshot`):** At decision creation time, immutable AI core fields (integer basis-point representation only, no floats) and UUID-ordered `G_context` leaves (embedding parent precedent `root_hash` values) are frozen in a `:DecisionSnapshot` node and sealed via $H_{\text{node}} = \text{SHA256}(H_{\text{state}} \parallel H_{\text{policy}} \parallel H_{\text{llm}} \parallel H_{\text{prompt}} \parallel \text{MerkleRoot}(G_{\text{context}}) \parallel H_{\text{nonce}})$ + Ed25519 institution signature. Integrity verification recomputes exclusively from `:DecisionSnapshot` so legitimate updates to live `Person`/`Policy` nodes never cause false tamper alerts. Backfilled historical records are labeled `legacy-sealed`.
+- **Append-Only `:AuditAttestation` Chain:** Post-hoc human reviews, overrides, and real-world outcomes are stored in signed, hash-chained `:AuditAttestation` nodes without mutating the sealed AI core.
+- **Cross-Bank Zero-Knowledge Proofs (`coincurve` secp256k1):** Pedersen commitments (`risk_score_bps`, `confidence_bps`, `credit_score`) are computed at creation time with a hash-to-curve generator `H`, embedded in the `zk_commitments` leaf of `G_context`, and bound by `H_node`. ZK proofs reuse those sealed commitments (never creating fresh ones) alongside Fiat-Shamir Schnorr opening proofs, 16-bit Pedersen range proofs, verifier challenge nonces, and salted Merkle inclusion proofs—allowing Bank B to verify precedent & policy compliance via `/api/zk/verify` with zero customer PII exposed.
+
 ---
 
 ## Core Scenarios

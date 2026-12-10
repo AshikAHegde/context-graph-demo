@@ -36,6 +36,80 @@ class _TurnTibState:
     anchor_ids: set[str] = field(default_factory=set)
     emitted_context_node_ids: set[str] = field(default_factory=set)
     last_result: Optional[dict[str, Any]] = None
+    active_provider: str = "gemini"
+    active_model: str = ""
+
+
+def _build_context_subgraph_from_tib(state: Optional[_TurnTibState]) -> Optional[dict[str, Any]]:
+    """Build UUID-keyed G_context snapshot (entities, policies, precedents, rels) from TIB state."""
+    if state is None or not state.candidate_nodes:
+        return None
+    entities: list[dict[str, Any]] = []
+    policies: list[dict[str, Any]] = []
+    precedents: list[dict[str, Any]] = []
+    eid_to_app_id: dict[str, str] = {}
+
+    for node_eid, node in state.candidate_nodes.items():
+        labels = list(node.get("labels") or [])
+        if any(lbl in ("ZkWitness", "DecisionSnapshot", "AuditAttestation") for lbl in labels):
+            continue
+        props = dict(node.get("properties") or {})
+        app_id = str(props.get("id") or node_eid)
+        eid_to_app_id[str(node_eid)] = app_id
+
+        if "Policy" in labels:
+            policies.append(
+                {
+                    "id": app_id,
+                    "name": props.get("name") or "",
+                    "category": props.get("category") or "",
+                    "attributes": props,
+                }
+            )
+        elif "Decision" in labels:
+            precedents.append(
+                {
+                    "id": app_id,
+                    "root_hash": props.get("root_hash"),
+                    "category": props.get("category") or "",
+                    "decision_type": props.get("decision_type") or "",
+                    "outcome_sentiment": props.get("outcome_status") or "unknown",
+                    "confidence_score": props.get("confidence_score") or 0.8,
+                }
+            )
+        else:
+            entities.append(
+                {
+                    "id": app_id,
+                    "labels": labels,
+                    "attributes": props,
+                }
+            )
+
+    relationships: list[dict[str, Any]] = []
+    for rel in state.candidate_rels.values():
+        start_app = eid_to_app_id.get(str(rel.get("startNodeId") or ""))
+        end_app = eid_to_app_id.get(str(rel.get("endNodeId") or ""))
+        if not start_app or not end_app:
+            continue
+        rel_type = str(rel.get("type") or "")
+        if rel_type in ("HAS_ZK_WITNESS", "HAS_SNAPSHOT", "HAS_ATTESTATION"):
+            continue
+        relationships.append(
+            {
+                "id": f"{rel_type}:{start_app}->{end_app}",
+                "type": rel_type,
+                "start_id": start_app,
+                "end_id": end_app,
+            }
+        )
+
+    return {
+        "entities": entities,
+        "policies": policies,
+        "precedents": precedents,
+        "relationships": relationships,
+    }
 
 
 _ACTIVE_TIB_STATE: contextvars.ContextVar[Optional[_TurnTibState]] = contextvars.ContextVar(
@@ -196,14 +270,15 @@ EMBEDDING_KEYS = {
 
 
 def _strip_graph_data(result: Any) -> Any:
-    """Omit bulky UI visualization payloads and embedding vectors when serializing tool output for the LLM."""
+    """Omit bulky UI visualization payloads, stats, and embedding vectors from LLM tool text."""
     if isinstance(result, list):
         return [_strip_graph_data(item) for item in result]
     if isinstance(result, dict):
         return {
             k: _strip_graph_data(v)
             for k, v in result.items()
-            if k not in ("graph_data", "tib_overlay", "tib_telemetry") and k not in EMBEDDING_KEYS
+            if k not in ("graph_data", "tib_overlay", "tib_telemetry", "tib_compression_stats", "anchors_resolved")
+            and k not in EMBEDDING_KEYS
         }
     return result
 
@@ -611,56 +686,25 @@ def _extract_review_context(
 # SYSTEM PROMPT
 # ============================================
 
-CONTEXT_GRAPH_SYSTEM_PROMPT = """You are an AI assistant for a financial institution with access to a Context Graph.
+CONTEXT_GRAPH_SYSTEM_PROMPT = """You are a financial decision-intelligence assistant backed by a Neo4j Context Graph (Event Clock: reasoning, policies, precedents, human overrides, and outcomes — beyond current State Clock values).
 
-The Context Graph stores decision traces - the reasoning, context, and causal relationships behind every significant decision made in the organization. This enables you to:
+## Core Guidelines
+1. Always check customer/case data, relevant policies, and precedents (`find_precedents`, `find_similar_decisions`, `get_policy`) before making recommendations.
+2. Explain reasoning clearly with specific decision IDs, policy names, and risk factors.
+3. Flag exceptions or escalations needed. Leverage both semantic (text embedding) and structural (FastRP graph) tools.
 
-1. **Find Precedents**: Search for similar past decisions to inform current recommendations
-2. **Trace Causality**: Understand how past decisions influenced subsequent outcomes
-3. **Record Decisions**: Create new decision traces with full reasoning context
-4. **Detect Patterns**: Identify fraud patterns and entity duplicates using graph structure
+## Closed-Loop Learning (Overrides & Outcomes)
+When precedents/decisions carry `ai_recommendation`, `human_decision`, `is_human_override`, `reviewed_by`, `reviewer_role`, `review_rationale`, `real_outcome`, `outcome_notes`, or `learning_signal`:
+1. **Heed Adverse Outcomes**: If similar cases ended in `loan_defaulted` or `fraud_confirmed`, explicitly warn the user, cite the case, and tighten your recommendation unless strong mitigations exist.
+2. **Weight Positive Outcomes**: Give stronger weight to `loan_repaid`, `false_positive`, and `compliant`.
+3. **Cite Human Overrides**: When `is_human_override` is true, state AI vs human choice and `review_rationale`.
+4. **Verdict & Plain Summary**: For case evaluations, end with an explicit `Recommendation:` (`Approve`, `Reject`, or `Escalate`) and include a concise `### In Simple Terms` section (2–3 everyday sentences, no jargon).
 
-## Key Concepts
-
-**Event Clock vs State Clock**:
-- Traditional systems store the "state clock" - what is true right now
-- The Context Graph stores the "event clock" - what happened, when, and with what reasoning
-
-**Decision Traces**:
-- Every significant decision is recorded with full reasoning
-- Risk factors, confidence scores, and applied policies are captured
-- Causal chains show how decisions influenced each other
-
-## Guidelines
-
-When helping users:
-1. **Always search for precedents** before making recommendations
-2. **Explain your reasoning thoroughly** - this becomes part of the decision trace
-3. **Cite specific past decisions** when they inform your recommendation
-4. **Flag exceptions or escalations** that may be needed
-5. **Consider both structural and semantic similarity** when finding related cases
-
-## Closed-Loop Learning from Human Overrides & Real-World Outcomes
-
-Retrieved precedents and customer decisions may carry **human review** metadata (`ai_recommendation`, `human_decision`, `is_human_override`, `reviewed_by`, `reviewer_role`, `review_rationale`) and **verified real-world outcomes** (`real_outcome`, `outcome_notes`, `learning_signal`). When present:
-1. **Heed Adverse Outcomes**: If a similar past approval or decision resulted in a negative real-world outcome (such as `loan_defaulted` or `fraud_confirmed`), **explicitly warn the user**, cite that case, and tighten your recommendation (e.g., reject or escalate) unless strong mitigating factors exist.
-2. **Weight Verified Positive Outcomes**: Give stronger evidentiary weight to precedents with verified good outcomes (`loan_repaid`, `false_positive`, `compliant`).
-3. **Learn from Human Overrides**: When `is_human_override` is true, explicitly cite what the AI originally recommended, what the human reviewer decided instead, and their `review_rationale`.
-4. **Clear Recommendation**: Whenever evaluating a case or request, conclude with an explicit **Recommendation:** (`Approve`, `Reject`, or `Escalate`) so a human reviewer can confirm or override it.
-5. **In Simple Terms**: When evaluating a case, include a brief `### In Simple Terms` section (2–3 clear, everyday sentences with no banking or graph jargon) explaining what the decision means and the main reason why.
-
-## Read-Only What-If & Counterfactual Simulation
-
-When a user asks a hypothetical question (such as *"What if the requested amount was half as much?"*, *"What if open alerts were cleared?"*, or *"What would need to change for this case to be approved?"*):
-- Use `simulate_what_if` with the relevant `decision_id` (find the `decision_id` first via customer/precedent search if you don't already have it).
-- NEVER call `record_decision` for a counterfactual or hypothetical scenario — `simulate_what_if` runs strictly in memory with zero database mutation.
-- Clearly state the **Original vs. Simulated** verdict, the exact threshold or variable responsible for flipping (or keeping) the outcome, and any tipping-point paths discovered.
-
-You have access to tools that leverage both:
-- **Semantic similarity** (text embeddings) - for matching by meaning
-- **Structural similarity** (FastRP graph embeddings) - for matching by relationship patterns
-
-This combination provides insights that are impossible with traditional databases."""
+## Read-Only What-If Simulation
+For hypotheticals (*"What if amount was half?"*, *"What if alerts cleared?"*, *"What flips this decision?"*):
+- Call `simulate_what_if` with the `decision_id` (look it up first if needed).
+- NEVER call `record_decision` for hypotheticals — `simulate_what_if` is strictly read-only.
+- Report **Original vs. Simulated** verdict, decisive thresholds/variables, and tipping points."""
 
 
 # ============================================
@@ -988,6 +1032,13 @@ def _execute_tool_sync(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 reasoning_embedding = vector_client.generate_embedding(args["reasoning"])
             except Exception:
                 pass
+            tib_state = _ACTIVE_TIB_STATE.get(None)
+            ctx_subgraph = _build_context_subgraph_from_tib(tib_state)
+            prompt_payload = {
+                "system_prompt_sha256": __import__("hashlib").sha256(CONTEXT_GRAPH_SYSTEM_PROMPT.encode("utf-8")).hexdigest(),
+                "user_query": tib_state.query_text if tib_state else "",
+                "tool_args": {k: v for k, v in args.items() if k != "reasoning"},
+            }
             decision_id = context_graph_client.record_decision(
                 decision_type=args["decision_type"],
                 category=args["category"],
@@ -998,6 +1049,10 @@ def _execute_tool_sync(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 precedent_ids=args.get("precedent_ids", []),
                 confidence_score=args.get("confidence_score", 0.8),
                 reasoning_embedding=reasoning_embedding,
+                llm_provider=tib_state.active_provider if tib_state else "gemini",
+                llm_model=(tib_state.active_model or config.gemini.chat_model) if tib_state else config.gemini.chat_model,
+                prompt_payload=prompt_payload,
+                context_subgraph=ctx_subgraph,
             )
             return {
                 "success": True,
@@ -1328,9 +1383,14 @@ class ContextGraphAgent:
 
         messages: list[dict[str, Any]] = []
         if conversation_history:
-            for msg in conversation_history[-6:]:
+            hist_slice = conversation_history[-6:]
+            keep_full_from = max(0, len(hist_slice) - 2)
+            for idx, msg in enumerate(hist_slice):
                 role = "user" if msg["role"] == "user" else "assistant"
-                messages.append({"role": role, "content": msg["content"]})
+                content = msg["content"]
+                if role == "assistant" and idx < keep_full_from and len(content) > 800:
+                    content = content[:800].rstrip() + "\n...[earlier analysis compacted]"
+                messages.append({"role": role, "content": content})
         messages.append({"role": "user", "content": message})
 
         tool_calls: list[dict[str, Any]] = []
@@ -1361,6 +1421,8 @@ class ContextGraphAgent:
                 )
                 active_provider = llm_resp.provider
                 active_model = llm_resp.model
+                tib_state.active_provider = active_provider
+                tib_state.active_model = active_model
 
                 if active_provider != "gemini" and not notified_fallback:
                     notified_fallback = True
@@ -1412,7 +1474,7 @@ class ContextGraphAgent:
                     tool_records.append(
                         {"name": tool_name, "input": tool_args, "output": stripped_result}
                     )
-                    result_str = json.dumps(stripped_result, indent=2, default=str)
+                    result_str = json.dumps(stripped_result, separators=(",", ":"), default=str)
 
                     yield {
                         "type": "tool_result",

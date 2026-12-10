@@ -15,7 +15,12 @@ import httpx
 from google.genai import types
 
 from .config import config
-from .gemini_pool import GeminiKeyPool, RotatingKeyPool, gemini_pool
+from .gemini_pool import (
+    GeminiKeyPool,
+    RotatingKeyPool,
+    _classify_error_cooldown_seconds,
+    gemini_pool,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -176,13 +181,22 @@ def _to_openai_messages(
 
 
 class GrokKeyPool(RotatingKeyPool):
-    """Thread-safe xAI Grok API key pool calling the OpenAI-compatible Chat Completions API."""
+    """Thread-safe Groq / xAI Grok API key pool calling OpenAI-compatible Chat Completions."""
+
+    DEFAULT_GROQ_MODELS = [
+        "openai/gpt-oss-120b",
+        "llama-3.3-70b-versatile",
+        "qwen/qwen3-32b",
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "llama-3.1-8b-instant",
+    ]
 
     def __init__(
         self,
         keys: Optional[list[str]] = None,
         base_url: Optional[str] = None,
         timeout_seconds: Optional[float] = None,
+        fallback_models: Optional[list[str]] = None,
     ):
         resolved_keys = keys if keys is not None else list(config.grok.api_keys or [])
         self.base_url = (base_url or config.grok.base_url).rstrip("/")
@@ -192,6 +206,17 @@ class GrokKeyPool(RotatingKeyPool):
         self.timeout_seconds = (
             timeout_seconds if timeout_seconds is not None else config.grok.timeout_seconds
         )
+        if fallback_models is not None:
+            self.fallback_models = list(fallback_models)
+        elif self.provider_name == "groq":
+            configured = (
+                config.grok.fallback_models
+                if config.grok.provider_name == "groq" and config.grok.fallback_models
+                else self.DEFAULT_GROQ_MODELS
+            )
+            self.fallback_models = list(configured)
+        else:
+            self.fallback_models = []
         self._http_client: Optional[httpx.Client] = None
 
     def _get_http_client(self) -> httpx.Client:
@@ -206,24 +231,39 @@ class GrokKeyPool(RotatingKeyPool):
                 self._http_client.close()
                 self._http_client = None
 
+    def _models_for_call(self, primary_model: str, fallback_models: Optional[list[str]]) -> list[str]:
+        candidates = [primary_model, *(fallback_models if fallback_models is not None else self.fallback_models)]
+        ordered: list[str] = []
+        for candidate in candidates:
+            if candidate and candidate not in ordered:
+                ordered.append(candidate)
+        return ordered
+
     def chat_completion(
         self,
         model: str,
         messages: list[dict[str, Any]],
         tools: Optional[list[dict[str, Any]]] = None,
         temperature: float = 0.7,
+        fallback_models: Optional[list[str]] = None,
     ) -> NormalizedLLMResponse:
-        """Execute a Grok chat completion request with key rotation."""
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-        }
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
+        """Execute a Groq/Grok chat completion across keys and quality-first fallback models."""
+        if not self._keys:
+            raise ValueError(f"No {self.provider_label} API keys configured in environment.")
 
-        def _call(api_key: str) -> NormalizedLLMResponse:
+        models_to_try = self._models_for_call(model, fallback_models)
+        total_keys = len(self._keys)
+
+        def _invoke(api_key: str, active_model: str) -> NormalizedLLMResponse:
+            payload: dict[str, Any] = {
+                "model": active_model,
+                "messages": messages,
+                "temperature": temperature,
+            }
+            if tools:
+                payload["tools"] = tools
+                payload["tool_choice"] = "auto"
+
             client = self._get_http_client()
             resp = client.post(
                 f"{self.base_url}/chat/completions",
@@ -239,7 +279,7 @@ class GrokKeyPool(RotatingKeyPool):
             data = resp.json()
             choices = data.get("choices") or []
             if not choices:
-                raise RuntimeError("Grok returned no choices.")
+                raise RuntimeError(f"{self.provider_label} returned no choices.")
 
             message = choices[0].get("message") or {}
             content = message.get("content")
@@ -268,16 +308,65 @@ class GrokKeyPool(RotatingKeyPool):
 
             text = content.strip() if isinstance(content, str) and content.strip() else None
             if text is None and not parsed_tool_calls:
-                raise RuntimeError("Grok returned an empty message.")
+                raise RuntimeError(f"{self.provider_label} returned an empty message.")
 
             return NormalizedLLMResponse(
                 text=text,
                 tool_calls=parsed_tool_calls,
                 provider=self.provider_name,
-                model=data.get("model") or model,
+                model=data.get("model") or active_model,
             )
 
-        return self._run_with_failover("chat completion", _call)
+        # Build quality-first (model, key_index) plan: ready slots first, cooled slots last
+        rr_indices = self._ordered_key_indices()
+        ready_attempts: list[tuple[str, int, str]] = []
+        cooled_attempts: list[tuple[float, str, int, str]] = []
+
+        import time
+
+        now = time.monotonic()
+        with self._lock:
+            for candidate_model in models_to_try:
+                for key_index in rr_indices:
+                    api_key = self._keys[key_index]
+                    slot_id = f"{api_key}::{candidate_model}"
+                    exp = self._cooldown_until.get(slot_id, 0.0)
+                    if exp <= now:
+                        ready_attempts.append((candidate_model, key_index, slot_id))
+                    else:
+                        cooled_attempts.append((exp, candidate_model, key_index, slot_id))
+
+        cooled_attempts.sort(key=lambda item: item[0])
+        attempt_plan = ready_attempts + [(m, idx, sid) for _, m, idx, sid in cooled_attempts]
+
+        errors: list[str] = []
+        for candidate_model, key_index, slot_id in attempt_plan:
+            api_key = self._keys[key_index]
+            masked_key = self._mask_key(api_key)
+            try:
+                result = _invoke(api_key, candidate_model)
+                self._clear_cooldown(slot_id)
+                with self._lock:
+                    self._current_index = (key_index + 1) % total_keys
+                return result
+            except Exception as exc:
+                cooldown = _classify_error_cooldown_seconds(exc)
+                self._mark_cooldown(slot_id, cooldown)
+                err_msg = (
+                    f"{candidate_model} Key [{key_index + 1}/{total_keys}] {masked_key} failed: {exc}"
+                )
+                logger.warning(
+                    f"[{self.__class__.__name__} Failover] {err_msg} (cooldown {cooldown:.0f}s)."
+                )
+                errors.append(err_msg)
+
+        error_summary = "\n".join(f"  - {err}" for err in errors)
+        logger.error(
+            f"[{self.__class__.__name__}] All {total_keys} {self.provider_label} key(s) & {len(models_to_try)} model(s) failed!\n{error_summary}"
+        )
+        raise RuntimeError(
+            f"All {self.provider_label} keys/models exhausted during chat completion:\n{error_summary}"
+        )
 
 
 class LLMFallbackClient:

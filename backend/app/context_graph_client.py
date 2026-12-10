@@ -3,8 +3,9 @@ Neo4j client for context graph operations.
 Handles entities, decisions, and causal relationships.
 """
 
+import json
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, Optional
 
 from neo4j import AsyncGraphDatabase, GraphDatabase
@@ -119,6 +120,21 @@ class ContextGraphClient:
                 "constraint",
                 "organization_id_unique",
                 "CREATE CONSTRAINT organization_id_unique IF NOT EXISTS FOR (o:Organization) REQUIRE o.id IS UNIQUE",
+            ),
+            (
+                "constraint",
+                "decision_snapshot_id_unique",
+                "CREATE CONSTRAINT decision_snapshot_id_unique IF NOT EXISTS FOR (s:DecisionSnapshot) REQUIRE s.id IS UNIQUE",
+            ),
+            (
+                "constraint",
+                "zk_witness_id_unique",
+                "CREATE CONSTRAINT zk_witness_id_unique IF NOT EXISTS FOR (w:ZkWitness) REQUIRE w.id IS UNIQUE",
+            ),
+            (
+                "constraint",
+                "audit_attestation_id_unique",
+                "CREATE CONSTRAINT audit_attestation_id_unique IF NOT EXISTS FOR (a:AuditAttestation) REQUIRE a.id IS UNIQUE",
             ),
             # Text indexes for search
             (
@@ -332,13 +348,15 @@ class ContextGraphClient:
                 OPTIONAL MATCH (d)-[:GRANTED_EXCEPTION]->(exception:Exception)
                 OPTIONAL MATCH (d)-[:TRIGGERED]->(escalation:Escalation)
                 OPTIONAL MATCH (d)-[:HAD_CONTEXT]->(context:DecisionContext)
+                OPTIONAL MATCH (d)-[:HAS_ATTESTATION]->(att:AuditAttestation)
                 WITH d,
                      maker,
                      collect(DISTINCT {id: entity.id, labels: labels(entity), name: entity.name}) AS about_entities,
                      collect(DISTINCT policy {.*}) AS policies,
                      collect(DISTINCT exception {.*}) AS exceptions,
                      collect(DISTINCT escalation {.*}) AS escalations,
-                     collect(DISTINCT context {.*}) AS contexts
+                     collect(DISTINCT context {.*}) AS contexts,
+                     collect(DISTINCT att {.*}) AS attestations
                 RETURN d {
                     .*,
                     about_entities: about_entities,
@@ -346,13 +364,224 @@ class ContextGraphClient:
                     policies: policies,
                     exceptions: exceptions,
                     escalations: escalations,
-                    contexts: contexts
+                    contexts: contexts,
+                    attestations: attestations
                 } AS decision
                 """,
                 {"decision_id": decision_id},
             )
             record = result.single()
             return convert_neo4j_value(record["decision"]) if record else None
+
+    def _collect_snapshot_inputs(
+        self,
+        session,
+        *,
+        decision_id: str,
+        customer_id: Optional[str] = None,
+        account_id: Optional[str] = None,
+        transaction_id: Optional[str] = None,
+        policy_ids: Optional[list[str]] = None,
+        precedent_ids: Optional[list[str]] = None,
+        context_subgraph: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Collect canonical UUID-keyed entities, policies, precedents, and relationships for G_context."""
+        entities_by_id: dict[str, dict[str, Any]] = {}
+        policies_by_id: dict[str, dict[str, Any]] = {}
+        precedents_by_id: dict[str, dict[str, Any]] = {}
+        rels_by_key: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        observed_risk_score: Optional[float] = None
+        observed_credit_score: Optional[int] = None
+
+        if context_subgraph:
+            for ent in context_subgraph.get("entities") or []:
+                eid = str(ent.get("id") or "")
+                if eid:
+                    entities_by_id[eid] = ent
+            for pol in context_subgraph.get("policies") or []:
+                pid = str(pol.get("id") or "")
+                if pid:
+                    policies_by_id[pid] = pol
+            for prec in context_subgraph.get("precedents") or []:
+                prid = str(prec.get("id") or "")
+                if prid:
+                    precedents_by_id[prid] = prec
+            for rel in context_subgraph.get("relationships") or []:
+                key = (
+                    str(rel.get("type") or ""),
+                    str(rel.get("start_id") or ""),
+                    str(rel.get("end_id") or ""),
+                    str(rel.get("id") or ""),
+                )
+                rels_by_key[key] = rel
+
+        # Fetch explicit linked entities by application UUID / elementId
+        for ref_id, rel_type in (
+            (customer_id, "ABOUT"),
+            (account_id, "ABOUT"),
+            (transaction_id, "ABOUT"),
+        ):
+            if not ref_id:
+                continue
+            rec = session.run(
+                """
+                MATCH (n)
+                WHERE n.id = $ref_id OR elementId(n) = $ref_id
+                RETURN n {.*} AS props, labels(n) AS labels
+                LIMIT 1
+                """,
+                {"ref_id": ref_id},
+            ).single()
+            if rec:
+                props = convert_node_properties(dict(rec["props"] or {}))
+                app_id = str(props.get("id") or ref_id)
+                labels = list(rec["labels"] or [])
+                if "Person" in labels:
+                    if props.get("risk_score") is not None and observed_risk_score is None:
+                        observed_risk_score = float(props["risk_score"])
+                    if props.get("credit_score") is not None and observed_credit_score is None:
+                        observed_credit_score = int(float(props["credit_score"]))
+                entities_by_id[app_id] = {
+                    "id": app_id,
+                    "labels": labels,
+                    "attributes": {
+                        k: v
+                        for k, v in props.items()
+                        if k not in ("fastrp_embedding", "fast_rp_embedding", "reasoning_embedding", "description_embedding")
+                    },
+                }
+                rels_by_key[(rel_type, decision_id, app_id, f"{rel_type}:{decision_id}->{app_id}")] = {
+                    "id": f"{rel_type}:{decision_id}->{app_id}",
+                    "type": rel_type,
+                    "start_id": decision_id,
+                    "end_id": app_id,
+                }
+
+        for pid in policy_ids or []:
+            if not pid:
+                continue
+            rec = session.run(
+                """
+                MATCH (p:Policy)
+                WHERE p.id = $pid OR elementId(p) = $pid
+                RETURN p {.*} AS props
+                LIMIT 1
+                """,
+                {"pid": pid},
+            ).single()
+            if rec:
+                props = convert_node_properties(dict(rec["props"] or {}))
+                app_id = str(props.get("id") or pid)
+                policies_by_id[app_id] = {
+                    "id": app_id,
+                    "name": props.get("name") or "",
+                    "category": props.get("category") or "",
+                    "attributes": {
+                        k: v
+                        for k, v in props.items()
+                        if k not in ("description_embedding", "fastrp_embedding")
+                    },
+                }
+                rels_by_key[("APPLIED_POLICY", decision_id, app_id, f"APPLIED_POLICY:{decision_id}->{app_id}")] = {
+                    "id": f"APPLIED_POLICY:{decision_id}->{app_id}",
+                    "type": "APPLIED_POLICY",
+                    "start_id": decision_id,
+                    "end_id": app_id,
+                }
+
+        for prid in precedent_ids or []:
+            if not prid:
+                continue
+            rec = session.run(
+                """
+                MATCH (p:Decision)
+                WHERE p.id = $prid OR elementId(p) = $prid
+                RETURN p {.*} AS props
+                LIMIT 1
+                """,
+                {"prid": prid},
+            ).single()
+            if rec:
+                props = convert_node_properties(dict(rec["props"] or {}))
+                app_id = str(props.get("id") or prid)
+                precedents_by_id[app_id] = {
+                    "id": app_id,
+                    "root_hash": props.get("root_hash"),
+                    "category": props.get("category") or "",
+                    "decision_type": props.get("decision_type") or "",
+                    "outcome_sentiment": props.get("outcome_status") or "unknown",
+                    "confidence_score": props.get("confidence_score") or 0.8,
+                }
+                rels_by_key[("FOLLOWED_PRECEDENT", decision_id, app_id, f"FOLLOWED_PRECEDENT:{decision_id}->{app_id}")] = {
+                    "id": f"FOLLOWED_PRECEDENT:{decision_id}->{app_id}",
+                    "type": "FOLLOWED_PRECEDENT",
+                    "start_id": decision_id,
+                    "end_id": app_id,
+                }
+
+        return {
+            "entities": list(entities_by_id.values()),
+            "policies": list(policies_by_id.values()),
+            "precedents": list(precedents_by_id.values()),
+            "relationships": list(rels_by_key.values()),
+            "observed_risk_score": observed_risk_score,
+            "observed_credit_score": observed_credit_score,
+        }
+
+    def _append_attestation(
+        self,
+        session,
+        *,
+        decision_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Append a signed, hash-chained :AuditAttestation node to an existing Decision."""
+        from .crypto_merkle import create_signed_attestation
+
+        chain_rec = session.run(
+            """
+            MATCH (d:Decision {id: $decision_id})
+            OPTIONAL MATCH (d)-[:HAS_ATTESTATION]->(a:AuditAttestation)
+            WITH d, a ORDER BY a.seq DESC
+            WITH d, collect(a) AS atts
+            RETURN d.root_hash AS root_hash,
+                   CASE WHEN size(atts) > 0 THEN atts[0].attestation_hash ELSE d.root_hash END AS prev_hash,
+                   CASE WHEN size(atts) > 0 THEN atts[0].seq + 1 ELSE 1 END AS next_seq
+            """,
+            {"decision_id": decision_id},
+        ).single()
+        if not chain_rec or not chain_rec["prev_hash"]:
+            return {}
+
+        att = create_signed_attestation(
+            decision_id=decision_id,
+            seq=int(chain_rec["next_seq"]),
+            event_type=event_type,
+            payload=payload,
+            prev_hash=str(chain_rec["prev_hash"]),
+        )
+        session.run(
+            """
+            MATCH (d:Decision {id: $decision_id})
+            CREATE (a:AuditAttestation {
+                id: $id,
+                decision_id: $decision_id,
+                seq: $seq,
+                event_type: $event_type,
+                payload_json: $payload_json,
+                prev_hash: $prev_hash,
+                attestation_hash: $attestation_hash,
+                signature: $signature,
+                signer_key_id: $signer_key_id,
+                signer_public_key_hex: $signer_public_key_hex,
+                created_at: $created_at
+            })
+            CREATE (d)-[:HAS_ATTESTATION]->(a)
+            """,
+            att,
+        )
+        return att
 
     def record_decision(
         self,
@@ -379,8 +608,18 @@ class ContextGraphClient:
         review_rationale: Optional[str] = None,
         review_status: Optional[str] = None,
         outcome_status: Optional[str] = None,
+        llm_provider: Optional[str] = None,
+        llm_model: Optional[str] = None,
+        prompt_payload: Optional[dict[str, Any]] = None,
+        context_subgraph: Optional[dict[str, Any]] = None,
+        zk_witness_inputs: Optional[dict[str, int]] = None,
     ) -> str:
-        """Record a new decision with full context and optional human review metadata."""
+        """
+        Record a new decision with frozen :DecisionSnapshot, Merkle-DAG H_node,
+        Ed25519 signature, encrypted :ZkWitness, and signed :AuditAttestation if reviewed.
+        """
+        from .crypto_merkle import seal_decision_provenance, to_bps
+
         decision_id = str(uuid.uuid4())
         risk_factors = risk_factors or []
         precedent_ids = precedent_ids or []
@@ -398,9 +637,60 @@ class ContextGraphClient:
         is_reviewed = bool(human_decision and reviewed_by)
         resolved_review_status = review_status or ("reviewed" if is_reviewed else None)
         resolved_outcome_status = outcome_status or ("pending" if is_reviewed else None)
+        decision_timestamp_iso = datetime.now(timezone.utc).isoformat()
+        resolved_ai_rec = ai_recommendation or decision_type
 
         with self.driver.session(database=self.database) as session:
-            # Create the decision
+            snap_inputs = self._collect_snapshot_inputs(
+                session,
+                decision_id=decision_id,
+                customer_id=customer_id,
+                account_id=account_id,
+                transaction_id=transaction_id,
+                policy_ids=policy_ids,
+                precedent_ids=precedent_ids,
+                context_subgraph=context_subgraph,
+            )
+
+            witness_inputs = {
+                "risk_score_bps": int(
+                    (zk_witness_inputs or {}).get("risk_score_bps")
+                    if (zk_witness_inputs or {}).get("risk_score_bps") is not None
+                    else to_bps(snap_inputs.get("observed_risk_score"), 2500)
+                ),
+                "confidence_bps": int(
+                    (zk_witness_inputs or {}).get("confidence_bps")
+                    if (zk_witness_inputs or {}).get("confidence_bps") is not None
+                    else to_bps(confidence_score, 8000)
+                ),
+                "credit_score": int(
+                    (zk_witness_inputs or {}).get("credit_score")
+                    if (zk_witness_inputs or {}).get("credit_score") is not None
+                    else (snap_inputs.get("observed_credit_score") or 700)
+                ),
+            }
+
+            seal = seal_decision_provenance(
+                decision_id=decision_id,
+                decision_type=decision_type,
+                category=category,
+                reasoning=reasoning,
+                confidence_score=float(confidence_score or 0.8),
+                risk_factors=risk_factors,
+                ai_recommendation=resolved_ai_rec,
+                decision_timestamp_iso=decision_timestamp_iso,
+                llm_provider=llm_provider or ("human_review" if is_reviewed else "gemini"),
+                llm_model=llm_model or ("human_review" if is_reviewed else "gemini-3.5-flash"),
+                prompt_payload=prompt_payload or {"decision_type": decision_type, "category": category},
+                entities=snap_inputs["entities"],
+                policies=snap_inputs["policies"],
+                precedents=snap_inputs["precedents"],
+                relationships=snap_inputs["relationships"],
+                zk_witness_inputs=witness_inputs,
+                seal_status="live-sealed",
+            )
+
+            # Create the Decision + frozen :DecisionSnapshot + encrypted :ZkWitness
             session.run(
                 """
                 CREATE (d:Decision {
@@ -408,7 +698,7 @@ class ContextGraphClient:
                     decision_type: $decision_type,
                     category: $category,
                     status: $status,
-                    decision_timestamp: datetime(),
+                    decision_timestamp: datetime($decision_timestamp),
                     reasoning: $reasoning,
                     reasoning_summary: $reasoning_summary,
                     confidence_score: $confidence_score,
@@ -425,14 +715,48 @@ class ContextGraphClient:
                     reviewed_at: CASE WHEN $is_reviewed THEN datetime() ELSE null END,
                     review_status: $review_status,
                     outcome_status: $outcome_status,
+                    root_hash: $root_hash,
+                    state_snapshot_hash: $state_snapshot_hash,
+                    policy_hash: $policy_hash,
+                    llm_version: $llm_version,
+                    llm_version_hash: $llm_version_hash,
+                    prompt_hash: $prompt_hash,
+                    context_merkle_root: $context_merkle_root,
+                    signature: $signature,
+                    signer_key_id: $signer_key_id,
+                    signer_public_key_hex: $signer_public_key_hex,
+                    parent_root_hashes: $parent_root_hashes,
+                    seal_status: $seal_status,
+                    sealed_at: $sealed_at,
                     created_at: datetime()
                 })
+                CREATE (s:DecisionSnapshot {
+                    id: $snapshot_id,
+                    decision_id: $decision_id,
+                    frozen_leaves_json: $frozen_leaves_json,
+                    state_snapshot_json: $state_snapshot_json,
+                    policy_snapshot_json: $policy_snapshot_json,
+                    llm_version_json: $llm_version_json,
+                    reasoning_salt: $reasoning_salt,
+                    prompt_salt: $prompt_salt,
+                    decision_nonce: $decision_nonce,
+                    created_at: $sealed_at
+                })
+                CREATE (w:ZkWitness {
+                    id: $witness_id,
+                    decision_id: $decision_id,
+                    encrypted_witness: $encrypted_witness,
+                    created_at: $sealed_at
+                })
+                CREATE (d)-[:HAS_SNAPSHOT]->(s)
+                CREATE (d)-[:HAS_ZK_WITNESS]->(w)
                 """,
                 {
                     "decision_id": decision_id,
                     "decision_type": decision_type,
                     "category": category,
                     "status": resolved_status,
+                    "decision_timestamp": decision_timestamp_iso,
                     "reasoning": reasoning,
                     "reasoning_summary": summary,
                     "confidence_score": confidence_score,
@@ -440,7 +764,7 @@ class ContextGraphClient:
                     "source_system": source_system or ("human_review" if is_reviewed else "ai_agent"),
                     "session_id": session_id,
                     "reasoning_embedding": reasoning_embedding,
-                    "ai_recommendation": ai_recommendation,
+                    "ai_recommendation": resolved_ai_rec,
                     "human_decision": human_decision,
                     "is_human_override": is_human_override,
                     "reviewed_by": reviewed_by,
@@ -449,8 +773,47 @@ class ContextGraphClient:
                     "is_reviewed": is_reviewed,
                     "review_status": resolved_review_status,
                     "outcome_status": resolved_outcome_status,
+                    "root_hash": seal["root_hash"],
+                    "state_snapshot_hash": seal["state_snapshot_hash"],
+                    "policy_hash": seal["policy_hash"],
+                    "llm_version": seal["llm_version"],
+                    "llm_version_hash": seal["llm_version_hash"],
+                    "prompt_hash": seal["prompt_hash"],
+                    "context_merkle_root": seal["context_merkle_root"],
+                    "signature": seal["signature"],
+                    "signer_key_id": seal["signer_key_id"],
+                    "signer_public_key_hex": seal["signer_public_key_hex"],
+                    "parent_root_hashes": seal["parent_root_hashes"],
+                    "seal_status": seal["seal_status"],
+                    "sealed_at": seal["sealed_at"],
+                    "snapshot_id": f"snap-{decision_id}",
+                    "frozen_leaves_json": json.dumps(seal["frozen_leaves"]),
+                    "state_snapshot_json": json.dumps(seal["state_snapshot"]),
+                    "policy_snapshot_json": json.dumps(seal["policy_snapshot"]),
+                    "llm_version_json": json.dumps(seal["llm_version_obj"]),
+                    "reasoning_salt": seal["reasoning_salt"],
+                    "prompt_salt": seal["prompt_salt"],
+                    "decision_nonce": seal["decision_nonce"],
+                    "witness_id": f"wit-{decision_id}",
+                    "encrypted_witness": seal["encrypted_witness"],
                 },
             )
+
+            if is_reviewed:
+                self._append_attestation(
+                    session,
+                    decision_id=decision_id,
+                    event_type="human_review",
+                    payload={
+                        "ai_recommendation": resolved_ai_rec,
+                        "human_decision": human_decision,
+                        "is_human_override": bool(is_human_override),
+                        "reviewed_by": reviewed_by,
+                        "reviewer_role": reviewer_role or "",
+                        "review_rationale": review_rationale or "",
+                        "status": resolved_status,
+                    },
+                )
 
             # Link to customer (accept UUID or elementId)
             if customer_id:
@@ -548,7 +911,301 @@ class ContextGraphClient:
                 },
             )
             record = result.single()
+            if record:
+                self._append_attestation(
+                    session,
+                    decision_id=decision_id,
+                    event_type="real_outcome",
+                    payload={
+                        "real_outcome": real_outcome,
+                        "outcome_notes": outcome_notes or "",
+                        "outcome_recorded_by": outcome_recorded_by or "risk_officer",
+                    },
+                )
             return convert_neo4j_value(record["decision"]) if record else None
+
+    def verify_decision_integrity(self, decision_id: str) -> Optional[dict[str, Any]]:
+        """
+        Verify a Decision's cryptographic integrity strictly from its frozen
+        :DecisionSnapshot + Ed25519 signature + parent precedent root hashes +
+        signed :AuditAttestation chain.
+        """
+        from .crypto_merkle import verify_decision_seal
+
+        with self.driver.session(database=self.database) as session:
+            rec = session.run(
+                """
+                MATCH (d:Decision {id: $decision_id})
+                OPTIONAL MATCH (d)-[:HAS_SNAPSHOT]->(s:DecisionSnapshot)
+                OPTIONAL MATCH (d)-[:HAS_ATTESTATION]->(a:AuditAttestation)
+                RETURN d {.*} AS decision,
+                       s {.*} AS snapshot,
+                       collect(DISTINCT a {.*}) AS attestations
+                """,
+                {"decision_id": decision_id},
+            ).single()
+            if not rec or not rec["decision"]:
+                return None
+
+            dec = convert_neo4j_value(dict(rec["decision"]))
+            snap = convert_neo4j_value(dict(rec["snapshot"])) if rec["snapshot"] else {}
+            attestations = [
+                convert_neo4j_value(dict(a)) for a in (rec["attestations"] or []) if a
+            ]
+
+            parent_map: dict[str, dict[str, Any]] = {}
+            if snap.get("frozen_leaves_json"):
+                try:
+                    leaves = json.loads(snap["frozen_leaves_json"])
+                    parent_ids = [
+                        str(lf["id"])
+                        for lf in leaves
+                        if lf.get("leaf_type") == "precedent_decision" and lf.get("id")
+                    ]
+                    if parent_ids:
+                        p_rows = session.run(
+                            """
+                            MATCH (p:Decision)
+                            WHERE p.id IN $pids
+                            RETURN p.id AS id, p.root_hash AS root_hash
+                            """,
+                            {"pids": parent_ids},
+                        )
+                        for prow in p_rows:
+                            parent_map[str(prow["id"])] = {"root_hash": prow["root_hash"]}
+                except Exception:
+                    pass
+
+            return verify_decision_seal(
+                decision_record=dec,
+                snapshot_record=snap,
+                attestations=attestations,
+                parent_decisions=parent_map,
+            )
+
+    def generate_decision_zk_proof(
+        self,
+        decision_id: str,
+        *,
+        verifier_nonce: Optional[str] = None,
+        max_risk_bps: int = 8500,
+        min_confidence_bps: int = 5000,
+        min_credit_score: int = 500,
+    ) -> Optional[dict[str, Any]]:
+        """Generate a PII-free ZK proof bundle bound to the Decision's sealed commitments."""
+        from .zk_prover import generate_cross_bank_zk_proof
+
+        with self.driver.session(database=self.database) as session:
+            rec = session.run(
+                """
+                MATCH (d:Decision {id: $decision_id})
+                OPTIONAL MATCH (d)-[:HAS_SNAPSHOT]->(s:DecisionSnapshot)
+                OPTIONAL MATCH (d)-[:HAS_ZK_WITNESS]->(w:ZkWitness)
+                RETURN d {.*} AS decision,
+                       s {.*} AS snapshot,
+                       w.encrypted_witness AS encrypted_witness
+                """,
+                {"decision_id": decision_id},
+            ).single()
+            if not rec or not rec["decision"]:
+                return None
+            if not rec["snapshot"] or not rec["encrypted_witness"]:
+                raise ValueError(
+                    "Decision is unsealed or missing frozen snapshot / encrypted ZK witness."
+                )
+
+            dec = convert_neo4j_value(dict(rec["decision"]))
+            snap = convert_neo4j_value(dict(rec["snapshot"]))
+            return generate_cross_bank_zk_proof(
+                decision_record=dec,
+                snapshot_record=snap,
+                encrypted_witness=str(rec["encrypted_witness"]),
+                verifier_nonce=verifier_nonce,
+                max_risk_bps=max_risk_bps,
+                min_confidence_bps=min_confidence_bps,
+                min_credit_score=min_credit_score,
+            )
+
+    def backfill_legacy_seals(self, limit: int = 50) -> dict[str, Any]:
+        """
+        Seal unsealed legacy Decision nodes and explicitly mark them `legacy-sealed`.
+        """
+        from .crypto_merkle import seal_decision_provenance, to_bps
+
+        sealed_ids: list[str] = []
+        with self.driver.session(database=self.database) as session:
+            rows = list(
+                session.run(
+                    """
+                    MATCH (d:Decision)
+                    WHERE d.root_hash IS NULL
+                    OPTIONAL MATCH (d)-[:ABOUT]->(e)
+                    OPTIONAL MATCH (d)-[:APPLIED_POLICY]->(pol:Policy)
+                    OPTIONAL MATCH (d)-[:FOLLOWED_PRECEDENT]->(prec:Decision)
+                    RETURN d {.*} AS decision,
+                           collect(DISTINCT {id: e.id, labels: labels(e), props: e {.*}}) AS entities,
+                           collect(DISTINCT pol {.*}) AS policies,
+                           collect(DISTINCT prec {.*}) AS precedents
+                    LIMIT $limit
+                    """,
+                    {"limit": limit},
+                )
+            )
+            for row in rows:
+                dec = convert_neo4j_value(dict(row["decision"]))
+                dec_id = str(dec.get("id") or "")
+                if not dec_id:
+                    continue
+
+                entities = []
+                observed_risk: Optional[float] = None
+                observed_credit: Optional[int] = None
+                rels = []
+                for ent in row["entities"] or []:
+                    if not ent or not ent.get("id"):
+                        continue
+                    props = convert_node_properties(dict(ent.get("props") or {}))
+                    labels = list(ent.get("labels") or [])
+                    if "Person" in labels:
+                        if props.get("risk_score") is not None and observed_risk is None:
+                            observed_risk = float(props["risk_score"])
+                        if props.get("credit_score") is not None and observed_credit is None:
+                            observed_credit = int(float(props["credit_score"]))
+                    eid = str(ent["id"])
+                    entities.append(
+                        {
+                            "id": eid,
+                            "labels": labels,
+                            "attributes": {
+                                k: v
+                                for k, v in props.items()
+                                if k not in ("fastrp_embedding", "fast_rp_embedding", "reasoning_embedding")
+                            },
+                        }
+                    )
+                    rels.append({"id": f"ABOUT:{dec_id}->{eid}", "type": "ABOUT", "start_id": dec_id, "end_id": eid})
+
+                policies = []
+                for pol in row["policies"] or []:
+                    if not pol or not pol.get("id"):
+                        continue
+                    pprops = convert_node_properties(dict(pol))
+                    pid = str(pprops["id"])
+                    policies.append(
+                        {
+                            "id": pid,
+                            "name": pprops.get("name") or "",
+                            "category": pprops.get("category") or "",
+                            "attributes": {k: v for k, v in pprops.items() if k != "description_embedding"},
+                        }
+                    )
+                    rels.append({"id": f"APPLIED_POLICY:{dec_id}->{pid}", "type": "APPLIED_POLICY", "start_id": dec_id, "end_id": pid})
+
+                precedents = []
+                for prec in row["precedents"] or []:
+                    if not prec or not prec.get("id"):
+                        continue
+                    pr = convert_node_properties(dict(prec))
+                    prid = str(pr["id"])
+                    precedents.append(
+                        {
+                            "id": prid,
+                            "root_hash": pr.get("root_hash"),
+                            "category": pr.get("category") or "",
+                            "decision_type": pr.get("decision_type") or "",
+                            "outcome_sentiment": pr.get("outcome_status") or "unknown",
+                            "confidence_score": pr.get("confidence_score") or 0.8,
+                        }
+                    )
+                    rels.append({"id": f"FOLLOWED_PRECEDENT:{dec_id}->{prid}", "type": "FOLLOWED_PRECEDENT", "start_id": dec_id, "end_id": prid})
+
+                ts_iso = str(dec.get("decision_timestamp") or datetime.now(timezone.utc).isoformat())
+                seal = seal_decision_provenance(
+                    decision_id=dec_id,
+                    decision_type=str(dec.get("decision_type") or "unknown"),
+                    category=str(dec.get("category") or "unknown"),
+                    reasoning=str(dec.get("reasoning") or ""),
+                    confidence_score=float(dec.get("confidence_score") or 0.8),
+                    risk_factors=list(dec.get("risk_factors") or []),
+                    ai_recommendation=str(dec.get("ai_recommendation") or dec.get("decision_type") or "unknown"),
+                    decision_timestamp_iso=ts_iso,
+                    llm_provider="legacy_seed",
+                    llm_model="legacy_seed",
+                    prompt_payload={"legacy_backfill": True, "decision_id": dec_id},
+                    entities=entities,
+                    policies=policies,
+                    precedents=precedents,
+                    relationships=rels,
+                    zk_witness_inputs={
+                        "risk_score_bps": to_bps(observed_risk, 2500),
+                        "confidence_bps": to_bps(dec.get("confidence_score"), 8000),
+                        "credit_score": observed_credit or 700,
+                    },
+                    seal_status="legacy-sealed",
+                )
+
+                session.run(
+                    """
+                    MATCH (d:Decision {id: $decision_id})
+                    SET d.root_hash = $root_hash,
+                        d.state_snapshot_hash = $state_snapshot_hash,
+                        d.policy_hash = $policy_hash,
+                        d.llm_version = $llm_version,
+                        d.llm_version_hash = $llm_version_hash,
+                        d.prompt_hash = $prompt_hash,
+                        d.context_merkle_root = $context_merkle_root,
+                        d.signature = $signature,
+                        d.signer_key_id = $signer_key_id,
+                        d.signer_public_key_hex = $signer_public_key_hex,
+                        d.parent_root_hashes = $parent_root_hashes,
+                        d.seal_status = 'legacy-sealed',
+                        d.sealed_at = $sealed_at
+                    MERGE (s:DecisionSnapshot {id: $snapshot_id})
+                    SET s.decision_id = $decision_id,
+                        s.frozen_leaves_json = $frozen_leaves_json,
+                        s.state_snapshot_json = $state_snapshot_json,
+                        s.policy_snapshot_json = $policy_snapshot_json,
+                        s.llm_version_json = $llm_version_json,
+                        s.reasoning_salt = $reasoning_salt,
+                        s.prompt_salt = $prompt_salt,
+                        s.decision_nonce = $decision_nonce,
+                        s.created_at = $sealed_at
+                    MERGE (w:ZkWitness {id: $witness_id})
+                    SET w.decision_id = $decision_id,
+                        w.encrypted_witness = $encrypted_witness,
+                        w.created_at = $sealed_at
+                    MERGE (d)-[:HAS_SNAPSHOT]->(s)
+                    MERGE (d)-[:HAS_ZK_WITNESS]->(w)
+                    """,
+                    {
+                        "decision_id": dec_id,
+                        "root_hash": seal["root_hash"],
+                        "state_snapshot_hash": seal["state_snapshot_hash"],
+                        "policy_hash": seal["policy_hash"],
+                        "llm_version": seal["llm_version"],
+                        "llm_version_hash": seal["llm_version_hash"],
+                        "prompt_hash": seal["prompt_hash"],
+                        "context_merkle_root": seal["context_merkle_root"],
+                        "signature": seal["signature"],
+                        "signer_key_id": seal["signer_key_id"],
+                        "signer_public_key_hex": seal["signer_public_key_hex"],
+                        "parent_root_hashes": seal["parent_root_hashes"],
+                        "sealed_at": seal["sealed_at"],
+                        "snapshot_id": f"snap-{dec_id}",
+                        "frozen_leaves_json": json.dumps(seal["frozen_leaves"]),
+                        "state_snapshot_json": json.dumps(seal["state_snapshot"]),
+                        "policy_snapshot_json": json.dumps(seal["policy_snapshot"]),
+                        "llm_version_json": json.dumps(seal["llm_version_obj"]),
+                        "reasoning_salt": seal["reasoning_salt"],
+                        "prompt_salt": seal["prompt_salt"],
+                        "decision_nonce": seal["decision_nonce"],
+                        "witness_id": f"wit-{dec_id}",
+                        "encrypted_witness": seal["encrypted_witness"],
+                    },
+                )
+                sealed_ids.append(dec_id)
+
+        return {"sealed_count": len(sealed_ids), "sealed_ids": sealed_ids, "seal_status": "legacy-sealed"}
 
     def update_decision_embedding(
         self,
@@ -791,11 +1448,14 @@ class ContextGraphClient:
             seen_node_ids = set()
             for node in record["nodes"] or []:
                 if node and node.element_id not in seen_node_ids:
+                    labels = list(node.labels)
+                    if any(lbl in ("ZkWitness", "DecisionSnapshot", "AuditAttestation") for lbl in labels):
+                        continue
                     seen_node_ids.add(node.element_id)
                     nodes.append(
                         GraphNode(
                             id=str(node.element_id),
-                            labels=list(node.labels),
+                            labels=labels,
                             properties=convert_node_properties(dict(node)),
                         )
                     )
@@ -804,6 +1464,13 @@ class ContextGraphClient:
             seen_rel_ids = set()
             for rel in record["relationships"] or []:
                 if rel is not None and rel.element_id not in seen_rel_ids:
+                    if rel.type in ("HAS_ZK_WITNESS", "HAS_SNAPSHOT", "HAS_ATTESTATION"):
+                        continue
+                    if (
+                        str(rel.start_node.element_id) not in seen_node_ids
+                        or str(rel.end_node.element_id) not in seen_node_ids
+                    ):
+                        continue
                     seen_rel_ids.add(rel.element_id)
                     relationships.append(
                         GraphRelationship(
@@ -870,7 +1537,7 @@ class ContextGraphClient:
             # Fetch direct relationships between the matched primary nodes
             between_result = session.run(
                 """
-                MATCH (a)-[r:!HAS_SIMILAR_FACTORS&!BELONGS_TO_DECISION_COMMUNITY&!BELONGS_TO_ACCOUNT_COMMUNITY]-(b)
+                MATCH (a)-[r:!HAS_SIMILAR_FACTORS&!BELONGS_TO_DECISION_COMMUNITY&!BELONGS_TO_ACCOUNT_COMMUNITY&!HAS_ZK_WITNESS&!HAS_SNAPSHOT&!HAS_ATTESTATION]-(b)
                 WHERE elementId(a) IN $eids AND elementId(b) IN $eids
                 RETURN DISTINCT r
                 """,
@@ -889,7 +1556,7 @@ class ContextGraphClient:
                     """
                     UNWIND $eids AS eid
                     MATCH (n) WHERE elementId(n) = eid
-                    OPTIONAL MATCH (n)-[r:!HAS_SIMILAR_FACTORS&!BELONGS_TO_DECISION_COMMUNITY&!BELONGS_TO_ACCOUNT_COMMUNITY]-(m)
+                    OPTIONAL MATCH (n)-[r:!HAS_SIMILAR_FACTORS&!BELONGS_TO_DECISION_COMMUNITY&!BELONGS_TO_ACCOUNT_COMMUNITY&!HAS_ZK_WITNESS&!HAS_SNAPSHOT&!HAS_ATTESTATION]-(m)
                     WITH n, collect(DISTINCT {rel: r, nbr: m})[0..$per_node_cap] AS pairs
                     UNWIND pairs AS pair
                     RETURN pair.rel AS r, pair.nbr AS m
@@ -959,11 +1626,14 @@ class ContextGraphClient:
             seen_node_ids = set()
             for node in record["nodes"] or []:
                 if node and node.element_id not in seen_node_ids:
+                    labels = list(node.labels)
+                    if any(lbl in ("ZkWitness", "DecisionSnapshot", "AuditAttestation") for lbl in labels):
+                        continue
                     seen_node_ids.add(node.element_id)
                     nodes.append(
                         GraphNode(
                             id=str(node.element_id),
-                            labels=list(node.labels),
+                            labels=labels,
                             properties=convert_node_properties(dict(node)),
                         )
                     )
@@ -972,6 +1642,13 @@ class ContextGraphClient:
             seen_rel_ids = set()
             for rel in record["relationships"] or []:
                 if rel is not None and rel.element_id not in seen_rel_ids:
+                    if rel.type in ("HAS_ZK_WITNESS", "HAS_SNAPSHOT", "HAS_ATTESTATION"):
+                        continue
+                    if (
+                        str(rel.start_node.element_id) not in seen_node_ids
+                        or str(rel.end_node.element_id) not in seen_node_ids
+                    ):
+                        continue
                     seen_rel_ids.add(rel.element_id)
                     relationships.append(
                         GraphRelationship(

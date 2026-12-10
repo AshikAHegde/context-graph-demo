@@ -20,7 +20,10 @@ import {
   LuChevronUp,
   LuDownload,
   LuFileText,
+  LuLock,
   LuNetwork,
+  LuShieldAlert,
+  LuShieldCheck,
   LuSparkles,
 } from "react-icons/lu";
 import {
@@ -29,7 +32,9 @@ import {
   getCausalChain,
   listDecisions,
   recordDecisionOutcome,
+  verifyDecisionIntegrity,
   type Decision,
+  type DecisionIntegrityResult,
   type SimilarDecision,
   type CausalChain,
   type GraphData,
@@ -44,6 +49,7 @@ interface DecisionTracePanelProps {
   onDecisionUpdated?: (decision: Decision, graphData?: GraphData) => void;
   onOpenWhatIf?: (decisionId: string) => void;
   onOpenGraph?: (decision?: Decision) => void;
+  onOpenZkProof?: (decision: Decision) => void;
   graphDecisions?: Decision[]; // Decisions from the graph visualization
   tibTelemetry?: TibTelemetry | null;
   tibBeta?: number;
@@ -255,7 +261,7 @@ const CATEGORY_COLORS: Record<string, string> = {
 };
 
 type BrowseFilter = "all" | "reviewed" | "overrides" | "pending" | "recorded";
-type DetailTab = "summary" | "lineage" | "outcome";
+type DetailTab = "summary" | "lineage" | "outcome" | "proof";
 
 const LIST_PAGE_SIZE = 8;
 
@@ -265,6 +271,7 @@ export function DecisionTracePanel({
   onDecisionUpdated,
   onOpenWhatIf,
   onOpenGraph,
+  onOpenZkProof,
   graphDecisions = [],
   tibTelemetry = null,
   tibBeta = 0.5,
@@ -294,6 +301,27 @@ export function DecisionTracePanel({
   const [outcomeSuccess, setOutcomeSuccess] = useState(false);
   const [exportingPdfId, setExportingPdfId] = useState<string | null>(null);
   const [pdfError, setPdfError] = useState<string | null>(null);
+
+  // Cryptographic integrity state
+  const [integrityResult, setIntegrityResult] =
+    useState<DecisionIntegrityResult | null>(null);
+  const [verifyingIntegrity, setVerifyingIntegrity] = useState(false);
+  const [integrityError, setIntegrityError] = useState<string | null>(null);
+
+  const handleVerifyIntegrity = useCallback(async (decisionId: string) => {
+    setIntegrityError(null);
+    setVerifyingIntegrity(true);
+    try {
+      const res = await verifyDecisionIntegrity(decisionId);
+      setIntegrityResult(res);
+    } catch (err) {
+      setIntegrityError(
+        err instanceof Error ? err.message : "Integrity verification failed.",
+      );
+    } finally {
+      setVerifyingIntegrity(false);
+    }
+  }, []);
 
   const handleExportAuditPdf = useCallback(
     async (targetDecision: Decision) => {
@@ -363,6 +391,8 @@ export function DecisionTracePanel({
       return;
     }
     setDetailTab("summary");
+    setIntegrityResult(null);
+    setIntegrityError(null);
 
     // Initialize outcome form from current decision
     if (decision.real_outcome) {
@@ -700,6 +730,15 @@ export function DecisionTracePanel({
                   {outcomeBadge.label}
                 </Badge>
               )}
+              {decision.seal_status && (
+                <Badge
+                  size="xs"
+                  colorPalette={decision.seal_status === "legacy-sealed" ? "yellow" : "teal"}
+                  variant="outline"
+                >
+                  {decision.seal_status}
+                </Badge>
+              )}
             </HStack>
             <Text fontSize="2xs" color="fg.muted">
               {displayTimestamp ? new Date(displayTimestamp).toLocaleDateString() : ""} ·{" "}
@@ -713,7 +752,8 @@ export function DecisionTracePanel({
               [
                 ["summary", "Summary"],
                 ["lineage", `Lineage (${(causalChain?.causes?.length || 0) + (causalChain?.effects?.length || 0) + similarDecisions.length})`],
-                ["outcome", "Review & Outcome"],
+                ["outcome", "Outcome"],
+                ["proof", "Proof & ZK"],
               ] as const
             ).map(([key, label]) => (
               <Button
@@ -1046,6 +1086,154 @@ export function DecisionTracePanel({
                 <Text fontSize="xs" color="fg.muted">
                   No similar decisions found.
                 </Text>
+              )}
+            </Box>
+          </VStack>
+        )}
+
+        {detailTab === "proof" && (
+          <VStack gap={3.5} align="stretch">
+            <Box
+              px={3}
+              py={2}
+              borderRadius="md"
+              borderWidth="1px"
+              borderColor="rgba(251, 191, 36, 0.35)"
+              bg="rgba(251, 191, 36, 0.08)"
+            >
+              <Text fontSize="2xs" color="var(--text)">
+                <strong>Notice:</strong> Prototype, unaudited crypto — frozen{" "}
+                <code>:DecisionSnapshot</code> + SHA-256 Merkle-DAG + Ed25519 + secp256k1
+                Pedersen/NIZK.
+              </Text>
+            </Box>
+
+            <Box className="trace-audit-box">
+              <Flex justify="space-between" align="center" gap={2} mb={2} flexWrap="wrap">
+                <HStack gap={1.5}>
+                  <LuLock size={13} />
+                  <Heading size="xs" color="var(--heading)">
+                    Merkle-DAG Non-Repudiation Seal
+                  </Heading>
+                </HStack>
+                <Badge
+                  size="xs"
+                  colorPalette={
+                    decision.seal_status === "legacy-sealed"
+                      ? "yellow"
+                      : decision.root_hash
+                        ? "teal"
+                        : "gray"
+                  }
+                  variant="solid"
+                >
+                  {decision.seal_status || (decision.root_hash ? "live-sealed" : "unsealed")}
+                </Badge>
+              </Flex>
+
+              <VStack align="stretch" gap={1.5} fontSize="xs" fontFamily="mono">
+                <Text color="var(--muted)" wordBreak="break-all">
+                  <strong>H_node:</strong> {decision.root_hash || "Not sealed"}
+                </Text>
+                <Text color="var(--muted)" wordBreak="break-all">
+                  <strong>MerkleRoot(G_ctx):</strong>{" "}
+                  {decision.context_merkle_root || "—"}
+                </Text>
+                <Text color="var(--muted)" wordBreak="break-all">
+                  <strong>PolicyHash:</strong> {decision.policy_hash || "—"}
+                </Text>
+                <Text color="var(--muted)" wordBreak="break-all">
+                  <strong>LLMVersion:</strong> {decision.llm_version || "—"}
+                </Text>
+                <Text color="var(--muted)" wordBreak="break-all">
+                  <strong>PromptHash:</strong> {decision.prompt_hash || "—"}
+                </Text>
+                <Text color="var(--muted)" wordBreak="break-all">
+                  <strong>Signer Key:</strong> {decision.signer_key_id || "—"}
+                </Text>
+              </VStack>
+
+              <HStack gap={2} mt={3} flexWrap="wrap">
+                <Button
+                  size="xs"
+                  colorPalette="brand"
+                  loading={verifyingIntegrity}
+                  loadingText="Verifying..."
+                  onClick={() => void handleVerifyIntegrity(decision.id)}
+                >
+                  <LuShieldCheck />
+                  Verify Integrity
+                </Button>
+                {onOpenZkProof && (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    borderColor="rgba(196, 242, 107, 0.45)"
+                    color="var(--lime)"
+                    onClick={() => onOpenZkProof(decision)}
+                  >
+                    Generate ZK Proof
+                  </Button>
+                )}
+              </HStack>
+
+              {integrityError && (
+                <Text fontSize="xs" color="red.400" mt={2}>
+                  {integrityError}
+                </Text>
+              )}
+
+              {integrityResult && (
+                <Box
+                  mt={3}
+                  p={2.5}
+                  borderRadius="md"
+                  borderWidth="1px"
+                  borderColor={
+                    integrityResult.verified
+                      ? "rgba(134, 215, 125, 0.45)"
+                      : "rgba(251, 113, 133, 0.45)"
+                  }
+                  bg={
+                    integrityResult.verified
+                      ? "rgba(134, 215, 125, 0.08)"
+                      : "rgba(251, 113, 133, 0.08)"
+                  }
+                >
+                  <HStack gap={1.5} mb={1.5}>
+                    {integrityResult.verified ? (
+                      <LuShieldCheck color="#86d77d" />
+                    ) : (
+                      <LuShieldAlert color="#fb7185" />
+                    )}
+                    <Text fontSize="xs" fontWeight="bold">
+                      {integrityResult.verified
+                        ? "SEAL VERIFIED (TAMPER-FREE)"
+                        : "TAMPER ALERT / UNSEALED"}
+                    </Text>
+                  </HStack>
+                  <Flex gap={1.5} flexWrap="wrap">
+                    {Object.entries(integrityResult.checks).map(([k, ok]) => (
+                      <Badge
+                        key={k}
+                        size="xs"
+                        colorPalette={ok ? "green" : "red"}
+                        variant="subtle"
+                      >
+                        {ok ? "✓" : "✗"} {k}
+                      </Badge>
+                    ))}
+                  </Flex>
+                  {integrityResult.mismatches.length > 0 && (
+                    <VStack align="stretch" gap={0.5} mt={2}>
+                      {integrityResult.mismatches.map((m, i) => (
+                        <Text key={i} fontSize="2xs" color="red.300">
+                          • {m}
+                        </Text>
+                      ))}
+                    </VStack>
+                  )}
+                </Box>
               )}
             </Box>
           </VStack>

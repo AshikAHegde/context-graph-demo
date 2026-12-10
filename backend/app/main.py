@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
 
 # Configure logging
 logging.basicConfig(
@@ -44,7 +45,9 @@ def _sse_json(payload) -> str:
     """Serialize SSE event payloads safely to JSON."""
     return json.dumps(payload, default=_json_default)
 from .context_graph_client import context_graph_client
+from .crypto_merkle import CRYPTO_DISCLAIMER, key_manager
 from .gds_client import gds_client
+from .zk_prover import verify_cross_bank_zk_proof
 from .models import (
     AuditPdfExportRequest,
     BacktestExplainRequest,
@@ -415,6 +418,15 @@ async def list_decisions(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post("/api/decisions/backfill-seals")
+async def backfill_legacy_seals(limit: int = 50):
+    """Seal unsealed legacy Decision nodes and label them as `legacy-sealed`."""
+    try:
+        return context_graph_client.backfill_legacy_seals(limit=limit)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.post("/api/decisions/review")
 async def submit_human_review(request: HumanReviewRequest):
     """
@@ -535,6 +547,86 @@ async def get_decision(decision_id: str):
     if not decision:
         raise HTTPException(status_code=404, detail="Decision not found")
     return decision
+
+
+class ZkProofGenerateRequest(BaseModel):
+    verifier_nonce: Optional[str] = Field(
+        default=None,
+        description="Verifier-supplied challenge nonce bound into Fiat-Shamir proofs",
+    )
+    max_risk_bps: int = Field(default=8500, ge=0, le=65535)
+    min_confidence_bps: int = Field(default=5000, ge=0, le=10000)
+    min_credit_score: int = Field(default=500, ge=0, le=1000)
+
+
+class ZkProofVerifyRequest(BaseModel):
+    proof_bundle: dict
+    expected_verifier_nonce: Optional[str] = None
+    trusted_public_key_hex: Optional[str] = None
+
+
+@app.get("/api/decisions/{decision_id}/verify")
+async def verify_decision_integrity_endpoint(decision_id: str):
+    """Verify Decision Merkle-DAG root hash, frozen snapshot, Ed25519 signature, and attestations."""
+    try:
+        res = context_graph_client.verify_decision_integrity(decision_id)
+        if res is None:
+            raise HTTPException(status_code=404, detail="Decision not found")
+        return res
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/decisions/{decision_id}/zk-proof")
+async def generate_decision_zk_proof_endpoint(
+    decision_id: str,
+    request: ZkProofGenerateRequest,
+):
+    """Generate a PII-free Zero-Knowledge Proof bound to sealed commitments in G_context."""
+    try:
+        bundle = context_graph_client.generate_decision_zk_proof(
+            decision_id,
+            verifier_nonce=request.verifier_nonce,
+            max_risk_bps=request.max_risk_bps,
+            min_confidence_bps=request.min_confidence_bps,
+            min_credit_score=request.min_credit_score,
+        )
+        if bundle is None:
+            raise HTTPException(status_code=404, detail="Decision not found")
+        return bundle
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/zk/verify")
+async def verify_zk_proof_endpoint(request: ZkProofVerifyRequest):
+    """Statelessly verify a Cross-Bank Zero-Knowledge Proof Bundle without PII."""
+    try:
+        return verify_cross_bank_zk_proof(
+            request.proof_bundle,
+            expected_verifier_nonce=request.expected_verifier_nonce,
+            trusted_public_key_hex=request.trusted_public_key_hex,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/crypto/public-key")
+async def get_institution_public_key():
+    """Return the institution Ed25519 public key and prototype crypto notice."""
+    return {
+        "key_id": key_manager.key_id,
+        "public_key_hex": key_manager.public_key_hex(),
+        "public_key_pem": key_manager.public_key_pem(),
+        "algorithm": "Ed25519 + SHA-256 Merkle-DAG + secp256k1 Pedersen/NIZK",
+        "disclaimer": CRYPTO_DISCLAIMER,
+    }
 
 
 @app.post("/api/decisions")

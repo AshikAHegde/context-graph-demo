@@ -16,6 +16,7 @@ dependencies = [
     "graphdatascience>=1.19",
     "reportlab>=4.2.0",
     "pillow>=10.0.0",
+    "coincurve>=20.0.0",
 ]
 
 [project.optional-dependencies]

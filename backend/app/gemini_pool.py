@@ -5,7 +5,9 @@ Provides thread-safe key parsing, masking, and round-robin failover across multi
 
 import logging
 import os
+import re
 import threading
+import time
 from typing import Any, Callable, Optional, TypeVar
 from dotenv import load_dotenv
 from google import genai
@@ -54,12 +56,42 @@ def parse_api_keys(*prefixes: str) -> list[str]:
 
 
 def parse_gemini_api_keys() -> list[str]:
-    """Extract and clean all available Google Gemini API keys from environment variables."""
+    """Extract and clean all available Google Gemini chat API keys from environment variables."""
     return parse_api_keys("GOOGLE", "GEMINI")
 
 
+def parse_gemini_embedding_api_keys() -> list[str]:
+    """Extract optional dedicated Gemini embedding API keys from environment variables."""
+    return parse_api_keys("GOOGLE_EMBEDDING", "GEMINI_EMBEDDING")
+
+
+def _classify_error_cooldown_seconds(exc: Exception) -> float:
+    """Determine cooldown duration (seconds) from a provider exception."""
+    msg = str(exc).lower()
+    if any(
+        tok in msg
+        for tok in ("401", "403", "api_key_invalid", "invalid api key", "permission_denied")
+    ):
+        return 900.0
+    if any(
+        tok in msg
+        for tok in ("429", "rate limit", "rate_limit", "resource_exhausted", "too many requests", "quota")
+    ):
+        match = re.search(r"try again in\s+(\d+(?:\.\d+)?)\s*(ms|s|m)?", msg)
+        if match:
+            val = float(match.group(1))
+            unit = match.group(2) or "s"
+            if unit == "ms":
+                val /= 1000.0
+            elif unit == "m":
+                val *= 60.0
+            return max(5.0, min(val + 1.0, 120.0))
+        return 45.0
+    return 10.0
+
+
 class RotatingKeyPool:
-    """Thread-safe API key pool with round-robin rotation and automatic failover."""
+    """Thread-safe API key pool with true round-robin rotation and error cooldowns."""
 
     provider_label: str = "API"
 
@@ -67,6 +99,7 @@ class RotatingKeyPool:
         self.provider_label = provider_label
         self._keys = list(keys) if keys is not None else []
         self._current_index = 0
+        self._cooldown_until: dict[str, float] = {}
         self._lock = threading.Lock()
 
         if self._keys:
@@ -102,31 +135,60 @@ class RotatingKeyPool:
                     f"Added {self.provider_label} key {self._mask_key(cleaned)} to pool. Total keys: {len(self._keys)}"
                 )
 
+    def _mark_cooldown(self, slot_id: str, seconds: float) -> None:
+        with self._lock:
+            self._cooldown_until[slot_id] = time.monotonic() + max(0.0, seconds)
+
+    def _clear_cooldown(self, slot_id: str) -> None:
+        with self._lock:
+            self._cooldown_until.pop(slot_id, None)
+
+    def _is_cooled(self, slot_id: str, now: Optional[float] = None) -> bool:
+        t = time.monotonic() if now is None else now
+        with self._lock:
+            return self._cooldown_until.get(slot_id, 0.0) > t
+
+    def _ordered_key_indices(self) -> list[int]:
+        """Return key indices in round-robin order, deferring keys currently on cooldown."""
+        total_keys = len(self._keys)
+        if total_keys == 0:
+            return []
+        now = time.monotonic()
+        with self._lock:
+            start_index = self._current_index % total_keys
+            rr_indices = [(start_index + offset) % total_keys for offset in range(total_keys)]
+            ready = [i for i in rr_indices if self._cooldown_until.get(self._keys[i], 0.0) <= now]
+            cooled = [
+                i for i in rr_indices if self._cooldown_until.get(self._keys[i], 0.0) > now
+            ]
+            # Try ready keys first; if all are cooling down, try earliest-expiring last
+            cooled.sort(key=lambda i: self._cooldown_until.get(self._keys[i], 0.0))
+            return ready + cooled
+
     def _run_with_failover(self, operation: str, fn: Callable[[str], T]) -> T:
-        """Execute `fn(api_key)` across pooled keys until one succeeds or all fail."""
+        """Execute `fn(api_key)` across pooled keys in true round-robin with cooldowns."""
         if not self._keys:
             raise ValueError(f"No {self.provider_label} API keys configured in environment.")
 
         total_keys = len(self._keys)
         errors: list[str] = []
 
-        with self._lock:
-            start_index = self._current_index
-
-        for attempt in range(total_keys):
-            key_index = (start_index + attempt) % total_keys
+        for key_index in self._ordered_key_indices():
             api_key = self._keys[key_index]
             masked_key = self._mask_key(api_key)
 
             try:
                 result = fn(api_key)
+                self._clear_cooldown(api_key)
                 with self._lock:
-                    self._current_index = key_index
+                    self._current_index = (key_index + 1) % total_keys
                 return result
             except Exception as e:
+                cooldown = _classify_error_cooldown_seconds(e)
+                self._mark_cooldown(api_key, cooldown)
                 err_msg = f"Key [{key_index + 1}/{total_keys}] {masked_key} failed: {str(e)}"
                 logger.warning(
-                    f"[{self.__class__.__name__} Failover] {err_msg}. Rotating to next API key..."
+                    f"[{self.__class__.__name__} Failover] {err_msg} (cooldown {cooldown:.0f}s). Rotating..."
                 )
                 errors.append(err_msg)
 
@@ -200,5 +262,9 @@ class GeminiKeyPool(RotatingKeyPool):
         )
 
 
-# Global singleton instance
+# Global singleton instances
 gemini_pool = GeminiKeyPool()
+_dedicated_embedding_keys = parse_gemini_embedding_api_keys()
+gemini_embedding_pool = (
+    GeminiKeyPool(keys=_dedicated_embedding_keys) if _dedicated_embedding_keys else gemini_pool
+)

@@ -38,6 +38,7 @@ from reportlab.platypus import (
 )
 
 from .context_graph_client import context_graph_client
+from .crypto_merkle import CRYPTO_DISCLAIMER
 from .simulator import (
     _evaluate_checks,
     _extract_metrics_from_bundle,
@@ -620,8 +621,30 @@ def build_audit_dossier_data(
 
     plain_summary = _extract_plain_summary_fallback(dec, verdict, primary_entity_name, metrics)
 
+    seal_info = {
+        "has_seal": bool(dec.get("root_hash")),
+        "seal_status": dec.get("seal_status") or ("unsealed" if not dec.get("root_hash") else "live-sealed"),
+        "root_hash": dec.get("root_hash") or "—",
+        "context_merkle_root": dec.get("context_merkle_root") or "—",
+        "policy_hash": dec.get("policy_hash") or "—",
+        "llm_version": dec.get("llm_version") or "—",
+        "prompt_hash": dec.get("prompt_hash") or "—",
+        "signature": dec.get("signature") or "—",
+        "signer_key_id": dec.get("signer_key_id") or "—",
+        "disclaimer": CRYPTO_DISCLAIMER,
+        "verified": None,
+    }
+    if source_mode != "live_evaluation" and dec.get("id") and dec.get("root_hash"):
+        try:
+            ver = context_graph_client.verify_decision_integrity(str(dec["id"]))
+            if ver is not None:
+                seal_info["verified"] = bool(ver.get("verified"))
+        except Exception:
+            seal_info["verified"] = None
+
     dossier = {
         "source_mode": source_mode,
+        "cryptographic_seal": seal_info,
         "generated_at": now_iso,
         "generated_display": now_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
         "decision_id": str(dec["id"]),
@@ -1574,6 +1597,41 @@ def render_audit_pdf(dossier: dict[str, Any]) -> bytes:
                 s_small,
             )
         )
+
+    seal = dossier.get("cryptographic_seal") or {}
+    story.append(Spacer(1, 8))
+    story.append(Paragraph("6. Cryptographic Merkle-DAG Non-Repudiation Seal", s_section))
+    seal_status_text = (
+        f"{str(seal.get('seal_status', 'unsealed')).upper()} · "
+        + (
+            "VERIFIED"
+            if seal.get("verified") is True
+            else ("FAILED" if seal.get("verified") is False else "NOT VERIFIED")
+        )
+        + f" ({seal.get('disclaimer', CRYPTO_DISCLAIMER)})"
+    )
+    seal_rows = [
+        [Paragraph("Seal Status", s_cell_bold), Paragraph(_esc(seal_status_text), s_cell)],
+        [Paragraph("H_node (Root Hash)", s_cell_bold), Paragraph(_esc(seal.get("root_hash")), s_cell)],
+        [Paragraph("MerkleRoot(G_context)", s_cell_bold), Paragraph(_esc(seal.get("context_merkle_root")), s_cell)],
+        [Paragraph("PolicyHash / LLMVersion", s_cell_bold), Paragraph(_esc(f"{seal.get('policy_hash')} | {seal.get('llm_version')}"), s_cell)],
+        [Paragraph("Ed25519 Key / Sig", s_cell_bold), Paragraph(_esc(f"{seal.get('signer_key_id')} | {str(seal.get('signature', ''))[:48]}..."), s_cell)],
+    ]
+    seal_tbl = Table(seal_rows, colWidths=[content_width * 0.28, content_width * 0.72])
+    seal_tbl.setStyle(
+        TableStyle(
+            [
+                ("ROWBACKGROUNDS", (0, 0), (-1, -1), [colors.white, BG_LIGHT]),
+                ("GRID", (0, 0), (-1, -1), 0.4, BORDER),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ]
+        )
+    )
+    story.append(seal_tbl)
 
     doc.build(
         story,

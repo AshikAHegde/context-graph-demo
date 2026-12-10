@@ -61,6 +61,20 @@ export interface Decision {
   outcome_notes?: string;
   outcome_recorded_at?: string;
   outcome_recorded_by?: string;
+  // Cryptographic Merkle-DAG seal metadata
+  root_hash?: string;
+  state_snapshot_hash?: string;
+  policy_hash?: string;
+  llm_version?: string;
+  llm_version_hash?: string;
+  prompt_hash?: string;
+  context_merkle_root?: string;
+  signature?: string;
+  signer_key_id?: string;
+  signer_public_key_hex?: string;
+  parent_root_hashes?: string[];
+  seal_status?: "live-sealed" | "legacy-sealed" | string;
+  sealed_at?: string;
 }
 
 export interface ReviewContext {
@@ -1135,6 +1149,105 @@ export async function previewTibCompression(params: {
     tib_enabled: params.tibEnabled ?? true,
     tib_beta: params.tibBeta ?? 0.5,
     max_context_tokens: params.maxContextTokens ?? null,
+  });
+  return response.data;
+}
+
+// CRYPTOGRAPHIC MERKLE-DAG & ZERO-KNOWLEDGE PROOF APIs
+// (prototype, unaudited crypto)
+export interface DecisionIntegrityResult {
+  verified: boolean;
+  seal_status: string;
+  disclaimer: string;
+  root_hash?: string;
+  recomputed_root_hash?: string;
+  context_merkle_root?: string;
+  signer_key_id?: string;
+  attestation_count?: number;
+  checks: Record<string, boolean>;
+  mismatches: string[];
+}
+
+export interface ZkProofBundle {
+  protocol: string;
+  disclaimer: string;
+  generated_at: string;
+  verifier_nonce: string;
+  institution: {
+    signer_key_id: string;
+    public_key_hex: string;
+    signature: string;
+  };
+  public_statement: Record<string, unknown>;
+  sealed_zk_leaf: Record<string, unknown>;
+  sealed_zk_merkle_proof: Record<string, unknown>;
+  disclosed_policies: Array<Record<string, unknown>>;
+  disclosed_precedents: Array<Record<string, unknown>>;
+  zk_proofs: Record<string, unknown>;
+  pii_redacted: string[];
+}
+
+export interface ZkVerifyResult {
+  verified: boolean;
+  disclaimer: string;
+  checks: Record<string, boolean>;
+  errors: string[];
+  precedent_count: number;
+  policy_count: number;
+}
+
+export interface InstitutionPublicKey {
+  key_id: string;
+  public_key_hex: string;
+  public_key_pem: string;
+  algorithm: string;
+  disclaimer: string;
+}
+
+export async function verifyDecisionIntegrity(
+  decisionId: string,
+): Promise<DecisionIntegrityResult> {
+  const response = await api.get<DecisionIntegrityResult>(
+    `/api/decisions/${encodeURIComponent(decisionId)}/verify`,
+  );
+  return response.data;
+}
+
+export async function generateDecisionZkProof(
+  decisionId: string,
+  params?: {
+    verifier_nonce?: string;
+    max_risk_bps?: number;
+    min_confidence_bps?: number;
+    min_credit_score?: number;
+  },
+): Promise<ZkProofBundle> {
+  const response = await api.post<ZkProofBundle>(
+    `/api/decisions/${encodeURIComponent(decisionId)}/zk-proof`,
+    params || {},
+  );
+  return response.data;
+}
+
+export async function verifyZkProof(params: {
+  proof_bundle: Record<string, unknown>;
+  expected_verifier_nonce?: string | null;
+  trusted_public_key_hex?: string | null;
+}): Promise<ZkVerifyResult> {
+  const response = await api.post<ZkVerifyResult>("/api/zk/verify", params);
+  return response.data;
+}
+
+export async function getInstitutionPublicKey(): Promise<InstitutionPublicKey> {
+  const response = await api.get<InstitutionPublicKey>("/api/crypto/public-key");
+  return response.data;
+}
+
+export async function backfillLegacySeals(
+  limit = 50,
+): Promise<{ sealed_count: number; sealed_ids: string[]; seal_status: string }> {
+  const response = await api.post("/api/decisions/backfill-seals", null, {
+    params: { limit },
   });
   return response.data;
 }

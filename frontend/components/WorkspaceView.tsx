@@ -24,6 +24,7 @@ import { ContextGraphOverlay } from "@/components/ContextGraphOverlay";
 import { DecisionTracePanel } from "@/components/DecisionTracePanel";
 import { SchemaDrawer } from "@/components/SchemaDrawer";
 import { SimulatorDrawer } from "@/components/SimulatorDrawer";
+import { ZkProofModal } from "@/components/ZkProofModal";
 import {
   getBackendHealth,
   getGraphData,
@@ -100,6 +101,9 @@ export function WorkspaceView() {
   );
   const [schemaDrawerOpen, setSchemaDrawerOpen] = useState(false);
   const [simDrawerOpen, setSimDrawerOpen] = useState(false);
+  const [zkModalOpen, setZkModalOpen] = useState(false);
+  const [zkModalMode, setZkModalMode] = useState<"prover" | "verifier">("verifier");
+  const [zkTargetDecision, setZkTargetDecision] = useState<Decision | null>(null);
   const [simMode, setSimMode] = useState<"case" | "policy">("case");
   const [simDecisionId, setSimDecisionId] = useState<string | null>(null);
   const [simCaseInputs, setSimCaseInputs] = useState<CaseWhatIfInputs | null>(
@@ -423,6 +427,13 @@ export function WorkspaceView() {
         activeOverlay={simulationOverlay}
       />
 
+      <ZkProofModal
+        open={zkModalOpen}
+        onClose={() => setZkModalOpen(false)}
+        decision={zkTargetDecision || selectedDecision}
+        initialMode={zkModalMode}
+      />
+
       <ContextGraphOverlay
         open={graphOverlayOpen}
         onClose={() => setGraphOverlayOpen(false)}
@@ -495,6 +506,20 @@ export function WorkspaceView() {
             >
               <LuFlaskConical aria-hidden="true" />
               <span>What-If</span>
+            </button>
+
+            <button
+              type="button"
+              className="whatif-trigger"
+              onClick={() => {
+                setZkTargetDecision(selectedDecision);
+                setZkModalMode(selectedDecision ? "prover" : "verifier");
+                setZkModalOpen(true);
+              }}
+              title="Zero-Knowledge Proof & Verifier (prototype, unaudited crypto)"
+            >
+              <LuShieldCheck aria-hidden="true" />
+              <span>ZK Proof</span>
             </button>
 
             <button
@@ -676,6 +701,11 @@ export function WorkspaceView() {
                   onDecisionUpdated={handleDecisionUpdated}
                   onOpenWhatIf={(id) => handleOpenWhatIf(id)}
                   onOpenGraph={(d) => void handleOpenGraphOverlay(d)}
+                  onOpenZkProof={(d) => {
+                    setZkTargetDecision(d);
+                    setZkModalMode("prover");
+                    setZkModalOpen(true);
+                  }}
                   graphDecisions={graphDecisions}
                   tibTelemetry={tibTelemetry}
                   tibBeta={tibBeta}

@@ -223,6 +223,116 @@ class TestLLMFallback(unittest.TestCase):
         self.assertEqual(len(res), 1)
         self.assertEqual(res[0]["id"], "d1")
 
+    def test_true_round_robin_and_cooldown_skips_rate_limited_key(self):
+        pool = GeminiKeyPool(keys=["key-1", "key-2"])
+        seen = []
+
+        def _ok(api_key: str) -> str:
+            seen.append(api_key)
+            return f"ok:{api_key}"
+
+        self.assertEqual(pool._run_with_failover("op", _ok), "ok:key-1")
+        self.assertEqual(pool._run_with_failover("op", _ok), "ok:key-2")
+        self.assertEqual(seen, ["key-1", "key-2"])
+
+        def _fail_first(api_key: str) -> str:
+            seen.append(api_key)
+            if api_key == "key-1":
+                raise RuntimeError("HTTP 429 rate_limit exceeded")
+            return f"ok:{api_key}"
+
+        self.assertEqual(pool._run_with_failover("op", _fail_first), "ok:key-2")
+        # Next call should skip key-1 while on cooldown without calling it
+        seen.clear()
+        self.assertEqual(pool._run_with_failover("op", _ok), "ok:key-2")
+        self.assertEqual(seen, ["key-2"])
+
+    def test_groq_multi_model_fallback_on_single_key(self):
+        groq_pool = GrokKeyPool(
+            keys=["gsk_only_key"],
+            base_url="https://api.groq.com/openai/v1",
+            fallback_models=["openai/gpt-oss-120b", "llama-3.3-70b-versatile"],
+        )
+        posted_models = []
+
+        def fake_post(url, headers=None, json=None):
+            posted_models.append(json["model"])
+            if json["model"] == "openai/gpt-oss-120b":
+                return FakeHttpResponse(429, {"error": "TPM rate limit reached"})
+            return FakeHttpResponse(
+                200,
+                {
+                    "model": "llama-3.3-70b-versatile",
+                    "choices": [{"message": {"content": "Handled by 70B fallback model"}}],
+                },
+            )
+
+        mock_http = MagicMock()
+        mock_http.post.side_effect = fake_post
+        groq_pool._get_http_client = MagicMock(return_value=mock_http)
+
+        resp = groq_pool.chat_completion(
+            model="openai/gpt-oss-120b",
+            messages=[{"role": "user", "content": "Hello"}],
+        )
+        self.assertEqual(resp.provider, "groq")
+        self.assertEqual(resp.model, "llama-3.3-70b-versatile")
+        self.assertEqual(posted_models, ["openai/gpt-oss-120b", "llama-3.3-70b-versatile"])
+
+        # Subsequent call skips rate-limited 120B slot directly and hits 70B
+        posted_models.clear()
+        resp2 = groq_pool.chat_completion(
+            model="openai/gpt-oss-120b",
+            messages=[{"role": "user", "content": "Follow-up"}],
+        )
+        self.assertEqual(resp2.model, "llama-3.3-70b-versatile")
+        self.assertEqual(posted_models, ["llama-3.3-70b-versatile"])
+
+    def test_vector_client_uses_dedicated_embedding_pool_and_lru_cache(self):
+        from app.vector_client import VectorClient
+
+        vc = VectorClient.__new__(VectorClient)
+        vc.embedding_model = "gemini-embedding-001"
+        vc.embedding_dimensions = 768
+
+        mock_emb_pool = MagicMock(spec=GeminiKeyPool)
+        mock_emb_pool.count = 1
+        mock_emb_pool.embed_content.return_value = SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[0.1, 0.2, 0.3])]
+        )
+        mock_chat_pool = MagicMock(spec=GeminiKeyPool)
+        mock_chat_pool.count = 1
+
+        with (
+            patch("app.vector_client.gemini_embedding_pool", mock_emb_pool),
+            patch("app.vector_client.gemini_pool", mock_chat_pool),
+        ):
+            v1 = vc.generate_embedding("Aarav Sharma personal loan")
+            v2 = vc.generate_embedding("  Aarav Sharma personal loan ")
+
+        self.assertEqual(v1, [0.1, 0.2, 0.3])
+        self.assertEqual(v2, [0.1, 0.2, 0.3])
+        self.assertEqual(mock_emb_pool.embed_content.call_count, 1)
+        self.assertEqual(mock_chat_pool.embed_content.call_count, 0)
+
+    def test_strip_graph_data_drops_ui_and_stats_payloads(self):
+        from app.agent import _strip_graph_data
+
+        cleaned = _strip_graph_data(
+            {
+                "decisions": [{"id": "d1", "reasoning_embedding": [0.1, 0.2]}],
+                "graph_data": {"nodes": [{"id": "n1"}]},
+                "tib_overlay": {"beta": 0.5},
+                "tib_telemetry": {"raw_tokens": 100},
+                "tib_compression_stats": {"mode": "compressed"},
+                "anchors_resolved": ["n1"],
+            }
+        )
+        self.assertIn("decisions", cleaned)
+        self.assertNotIn("reasoning_embedding", cleaned["decisions"][0])
+        for key in ("graph_data", "tib_overlay", "tib_telemetry", "tib_compression_stats", "anchors_resolved"):
+            self.assertNotIn(key, cleaned)
+
 
 if __name__ == "__main__":
     unittest.main()

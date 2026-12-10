@@ -3,7 +3,7 @@ Configuration management for the Context Graph application.
 """
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -37,6 +37,7 @@ class GeminiConfig:
 
     api_key: str
     api_keys: list[str] = None  # type: ignore
+    embedding_api_keys: list[str] = None  # type: ignore
     chat_model: str = "gemini-2.5-flash"
     embedding_model: str = "gemini-embedding-001"
     embedding_dimensions: int = 768
@@ -44,13 +45,15 @@ class GeminiConfig:
 
     @classmethod
     def from_env(cls) -> "GeminiConfig":
-        from .gemini_pool import parse_gemini_api_keys
+        from .gemini_pool import parse_gemini_api_keys, parse_gemini_embedding_api_keys
 
         keys = parse_gemini_api_keys()
+        emb_keys = parse_gemini_embedding_api_keys()
         primary_key = keys[0] if keys else os.getenv("GOOGLE_API_KEY", "")
         return cls(
             api_key=primary_key,
             api_keys=keys,
+            embedding_api_keys=emb_keys,
             chat_model=os.getenv("GEMINI_CHAT_MODEL", "gemini-2.5-flash"),
             embedding_model=os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001"),
             embedding_dimensions=int(os.getenv("GEMINI_EMBEDDING_DIMENSIONS", "768")),
@@ -65,6 +68,7 @@ class GrokConfig:
     api_key: str
     api_keys: list[str] = None  # type: ignore
     chat_model: str = "grok-3-mini"
+    fallback_models: list[str] = field(default_factory=list)
     base_url: str = "https://api.x.ai/v1"
     timeout_seconds: float = 30.0
     enabled: bool = True
@@ -83,17 +87,41 @@ class GrokConfig:
         default_base_url = (
             "https://api.groq.com/openai/v1" if is_groq else "https://api.x.ai/v1"
         )
+        resolved_model = (
+            os.getenv("GROQ_CHAT_MODEL")
+            or os.getenv("GROQ_MODEL")
+            or os.getenv("GROK_CHAT_MODEL")
+            or os.getenv("GROK_MODEL")
+            or os.getenv("XAI_MODEL")
+            or default_model
+        )
+        raw_fallbacks = os.getenv("GROQ_FALLBACK_MODELS") or os.getenv("GROK_FALLBACK_MODELS")
+        if raw_fallbacks is not None and raw_fallbacks.strip():
+            fallback_candidates = [
+                m.strip() for m in raw_fallbacks.replace(";", ",").split(",") if m.strip()
+            ]
+        elif is_groq:
+            # Quality-first cascade across independent Groq model quota buckets
+            fallback_candidates = [
+                resolved_model,
+                "llama-3.3-70b-versatile",
+                "qwen/qwen3-32b",
+                "meta-llama/llama-4-scout-17b-16e-instruct",
+                "llama-3.1-8b-instant",
+            ]
+        else:
+            fallback_candidates = [resolved_model]
+
+        deduped_models: list[str] = []
+        for candidate in [resolved_model, *fallback_candidates]:
+            if candidate and candidate not in deduped_models:
+                deduped_models.append(candidate)
+
         return cls(
             api_key=primary_key,
             api_keys=keys,
-            chat_model=(
-                os.getenv("GROQ_CHAT_MODEL")
-                or os.getenv("GROQ_MODEL")
-                or os.getenv("GROK_CHAT_MODEL")
-                or os.getenv("GROK_MODEL")
-                or os.getenv("XAI_MODEL")
-                or default_model
-            ),
+            chat_model=resolved_model,
+            fallback_models=deduped_models,
             base_url=(
                 os.getenv("GROQ_BASE_URL")
                 or os.getenv("GROK_BASE_URL")

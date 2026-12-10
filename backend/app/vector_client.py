@@ -4,7 +4,11 @@ Handles semantic similarity using text embeddings and hybrid search.
 Uses Google Gemini text-embedding-004 for generating embeddings.
 """
 
+from collections import OrderedDict
+import hashlib
 import logging
+import threading
+import time
 from typing import Optional
 
 from google import genai
@@ -13,7 +17,7 @@ from neo4j import GraphDatabase
 
 from .config import config
 from .context_graph_client import convert_neo4j_value
-from .gemini_pool import gemini_pool
+from .gemini_pool import gemini_embedding_pool, gemini_pool
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +138,78 @@ class VectorClient:
         self.database = config.neo4j.database
         self.embedding_model = config.gemini.embedding_model
         self.embedding_dimensions = config.gemini.embedding_dimensions
+        self._cache_lock = threading.Lock()
+        self._embedding_cache: OrderedDict[str, tuple[float, list[float]]] = OrderedDict()
+        self._cache_maxsize = 512
+        self._cache_ttl_seconds = 3600.0
+
+    def _ensure_cache(self):
+        if not hasattr(self, "_cache_lock"):
+            self._cache_lock = threading.Lock()
+            self._embedding_cache = OrderedDict()
+            self._cache_maxsize = 512
+            self._cache_ttl_seconds = 3600.0
+
+    def _cache_key(self, text: str) -> str:
+        model = getattr(self, "embedding_model", config.gemini.embedding_model)
+        dims = getattr(self, "embedding_dimensions", config.gemini.embedding_dimensions)
+        return hashlib.sha256(f"{model}:{dims}:{text}".encode("utf-8")).hexdigest()
+
+    def _get_cached_embedding(self, text: str) -> Optional[list[float]]:
+        self._ensure_cache()
+        key = self._cache_key(text)
+        now = time.monotonic()
+        with self._cache_lock:
+            entry = self._embedding_cache.get(key)
+            if not entry:
+                return None
+            expires_at, vec = entry
+            if expires_at <= now:
+                self._embedding_cache.pop(key, None)
+                return None
+            self._embedding_cache.move_to_end(key)
+            return list(vec)
+
+    def _put_cached_embedding(self, text: str, vec: list[float]) -> None:
+        self._ensure_cache()
+        key = self._cache_key(text)
+        expires_at = time.monotonic() + self._cache_ttl_seconds
+        with self._cache_lock:
+            self._embedding_cache[key] = (expires_at, list(vec))
+            self._embedding_cache.move_to_end(key)
+            while len(self._embedding_cache) > self._cache_maxsize:
+                self._embedding_cache.popitem(last=False)
+
+    def _embed_with_pool_fallback(
+        self,
+        contents,
+        config_params: types.EmbedContentConfig,
+    ):
+        """Try dedicated embedding pool first, falling back to primary gemini_pool if distinct."""
+        model = getattr(self, "embedding_model", config.gemini.embedding_model)
+        if gemini_embedding_pool is not gemini_pool and gemini_embedding_pool.count > 0:
+            try:
+                return gemini_embedding_pool.embed_content(
+                    model=model,
+                    contents=contents,
+                    config=config_params,
+                )
+            except Exception as emb_exc:
+                if gemini_pool.count > 0:
+                    logger.warning(
+                        f"Dedicated embedding key pool failed ({emb_exc}); falling back to primary Gemini key pool."
+                    )
+                    return gemini_pool.embed_content(
+                        model=model,
+                        contents=contents,
+                        config=config_params,
+                    )
+                raise
+        return gemini_pool.embed_content(
+            model=model,
+            contents=contents,
+            config=config_params,
+        )
 
     def close(self):
         self.driver.close()
@@ -143,24 +219,44 @@ class VectorClient:
     # ============================================
 
     def generate_embedding(self, text: str) -> list[float]:
-        """Generate an embedding for the given text using Google Gemini with failover."""
-        config_params = types.EmbedContentConfig(output_dimensionality=self.embedding_dimensions)
-        response = gemini_pool.embed_content(
-            model=self.embedding_model,
-            contents=text,
-            config=config_params,
-        )
-        return response.embeddings[0].values
+        """Generate an embedding for the given text using dedicated key pool + LRU cache."""
+        normalized = text.strip() if isinstance(text, str) else str(text)
+        cached = self._get_cached_embedding(normalized)
+        if cached is not None:
+            return cached
+
+        dims = getattr(self, "embedding_dimensions", config.gemini.embedding_dimensions)
+        config_params = types.EmbedContentConfig(output_dimensionality=dims)
+        response = self._embed_with_pool_fallback(normalized, config_params)
+        vec = list(response.embeddings[0].values)
+        self._put_cached_embedding(normalized, vec)
+        return vec
 
     def generate_embeddings_batch(self, texts: list[str]) -> list[list[float]]:
-        """Generate embeddings for multiple texts using Google Gemini with failover."""
-        config_params = types.EmbedContentConfig(output_dimensionality=self.embedding_dimensions)
-        response = gemini_pool.embed_content(
-            model=self.embedding_model,
-            contents=texts,
-            config=config_params,
-        )
-        return [emb.values for emb in response.embeddings]
+        """Generate embeddings for multiple texts using dedicated key pool + cache."""
+        dims = getattr(self, "embedding_dimensions", config.gemini.embedding_dimensions)
+        config_params = types.EmbedContentConfig(output_dimensionality=dims)
+        results: list[Optional[list[float]]] = [None] * len(texts)
+        missing_indices: list[int] = []
+        missing_texts: list[str] = []
+
+        for idx, raw_text in enumerate(texts):
+            norm = raw_text.strip() if isinstance(raw_text, str) else str(raw_text)
+            cached = self._get_cached_embedding(norm)
+            if cached is not None:
+                results[idx] = cached
+            else:
+                missing_indices.append(idx)
+                missing_texts.append(norm)
+
+        if missing_texts:
+            response = self._embed_with_pool_fallback(missing_texts, config_params)
+            for idx, norm_text, emb in zip(missing_indices, missing_texts, response.embeddings):
+                vec = list(emb.values)
+                self._put_cached_embedding(norm_text, vec)
+                results[idx] = vec
+
+        return [vec if vec is not None else [] for vec in results]
 
     # ============================================
     # SEMANTIC SEARCH
