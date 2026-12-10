@@ -15,7 +15,7 @@ import {
   Textarea,
   Input,
 } from "@chakra-ui/react";
-import { LuDownload, LuFileText } from "react-icons/lu";
+import { LuDownload, LuFileText, LuNetwork } from "react-icons/lu";
 import {
   exportDecisionAuditPdf,
   getSimilarDecisions,
@@ -34,6 +34,7 @@ interface DecisionTracePanelProps {
   onDecisionSelect: (decision: Decision) => void;
   onDecisionUpdated?: (decision: Decision, graphData?: GraphData) => void;
   onOpenWhatIf?: (decisionId: string) => void;
+  onOpenGraph?: (decision?: Decision) => void;
   graphDecisions?: Decision[]; // Decisions from the graph visualization
 }
 
@@ -241,12 +242,16 @@ const CATEGORY_COLORS: Record<string, string> = {
 };
 
 type BrowseFilter = "all" | "reviewed" | "overrides" | "pending" | "recorded";
+type DetailTab = "summary" | "lineage" | "outcome";
+
+const LIST_PAGE_SIZE = 8;
 
 export function DecisionTracePanel({
   decision,
   onDecisionSelect,
   onDecisionUpdated,
   onOpenWhatIf,
+  onOpenGraph,
   graphDecisions = [],
 }: DecisionTracePanelProps) {
   const [similarDecisions, setSimilarDecisions] = useState<SimilarDecision[]>(
@@ -260,6 +265,8 @@ export function DecisionTracePanel({
   const [browseFilter, setBrowseFilter] = useState<BrowseFilter>("all");
   const [browsedDecisions, setBrowsedDecisions] = useState<Decision[]>([]);
   const [loadingBrowse, setLoadingBrowse] = useState(false);
+  const [visibleCount, setVisibleCount] = useState<number>(LIST_PAGE_SIZE);
+  const [detailTab, setDetailTab] = useState<DetailTab>("summary");
 
   // Outcome recording form state
   const [selectedOutcome, setSelectedOutcome] = useState<string>("loan_repaid");
@@ -329,11 +336,16 @@ export function DecisionTracePanel({
   }, [decision, listMode, browseFilter, fetchBrowsedDecisions]);
 
   useEffect(() => {
+    setVisibleCount(LIST_PAGE_SIZE);
+  }, [listMode, browseFilter, graphDecisions.length]);
+
+  useEffect(() => {
     if (!decision) {
       setSimilarDecisions([]);
       setCausalChain(null);
       return;
     }
+    setDetailTab("summary");
 
     // Initialize outcome form from current decision
     if (decision.real_outcome) {
@@ -414,90 +426,133 @@ export function DecisionTracePanel({
         : "Ask the AI assistant to evaluate a case, or switch to All Decisions to review past cases and record outcomes."
       : "Browse recent, overridden, and pending-outcome decisions to record what actually happened.";
 
+  const visibleDecisions = decisionsToShow.slice(0, visibleCount);
+  const hasMoreDecisions = decisionsToShow.length > visibleCount;
+
   // Show decisions list when no decision is selected
   if (!decision) {
     return (
-      <Box p={4}>
-        <VStack gap={3.5} align="stretch">
-          <HStack gap={1.5} className="trace-filter-tabs">
-            <Button
-              size="xs"
-              variant={listMode === "graph" ? "solid" : "ghost"}
-              colorPalette={listMode === "graph" ? "brand" : "gray"}
-              onClick={() => setListMode("graph")}
-              flex={1}
-            >
-              In Graph ({graphDecisions.length})
-            </Button>
-            <Button
-              size="xs"
-              variant={listMode === "browse" ? "solid" : "ghost"}
-              colorPalette={listMode === "browse" ? "brand" : "gray"}
-              onClick={() => setListMode("browse")}
-              flex={1}
-            >
-              All Decisions
-            </Button>
-          </HStack>
+      <Flex direction="column" h="100%" minH={0}>
+        <Box
+          px={4}
+          pt={3}
+          pb={2.5}
+          borderBottom="1px solid"
+          borderColor="var(--border)"
+          flexShrink={0}
+        >
+          <VStack gap={2.5} align="stretch">
+            <HStack gap={1.5} className="trace-filter-tabs">
+              <Button
+                size="xs"
+                variant={listMode === "graph" ? "solid" : "ghost"}
+                colorPalette={listMode === "graph" ? "brand" : "gray"}
+                onClick={() => setListMode("graph")}
+                flex={1}
+              >
+                In Graph ({graphDecisions.length})
+              </Button>
+              <Button
+                size="xs"
+                variant={listMode === "browse" ? "solid" : "ghost"}
+                colorPalette={listMode === "browse" ? "brand" : "gray"}
+                onClick={() => setListMode("browse")}
+                flex={1}
+              >
+                All Decisions
+              </Button>
+            </HStack>
 
-          <Box>
-            <Heading size="sm" mb={1}>
-              {listTitle}
-            </Heading>
-            <Text fontSize="xs" color="fg.muted">
-              {listDescription}
-            </Text>
-          </Box>
-
-          {listMode === "browse" && (
-            <Flex gap={1.5} flexWrap="wrap">
-              {(
-                [
-                  ["all", "All"],
-                  ["reviewed", "Reviewed"],
-                  ["overrides", "Overrides"],
-                  ["pending", "Pending Outcome"],
-                  ["recorded", "Outcome Recorded"],
-                ] as const
-              ).map(([key, label]) => (
+            <Flex justify="space-between" align="center" gap={2} flexWrap="wrap">
+              <Box minW={0} flex={1}>
+                <Heading size="xs" mb={0.5}>
+                  {listTitle}
+                </Heading>
+                <Text fontSize="xs" color="fg.muted" lineClamp={1}>
+                  {listDescription}
+                </Text>
+              </Box>
+              {onOpenGraph && (
                 <Button
-                  key={key}
                   size="2xs"
-                  variant={browseFilter === key ? "solid" : "outline"}
-                  colorPalette={browseFilter === key ? "purple" : "gray"}
-                  onClick={() => setBrowseFilter(key)}
+                  variant="outline"
+                  borderColor="rgba(112, 184, 255, 0.4)"
+                  color="var(--blue)"
+                  bg="rgba(112, 184, 255, 0.08)"
+                  _hover={{ bg: "rgba(112, 184, 255, 0.16)" }}
+                  onClick={() => onOpenGraph()}
+                  flexShrink={0}
                 >
-                  {label}
+                  <LuNetwork />
+                  Context Graph
                 </Button>
-              ))}
+              )}
             </Flex>
-          )}
 
+            {listMode === "browse" && (
+              <Flex gap={1.5} flexWrap="wrap">
+                {(
+                  [
+                    ["all", "All"],
+                    ["reviewed", "Reviewed"],
+                    ["overrides", "Overrides"],
+                    ["pending", "Pending Outcome"],
+                    ["recorded", "Outcome Recorded"],
+                  ] as const
+                ).map(([key, label]) => (
+                  <Button
+                    key={key}
+                    size="2xs"
+                    variant={browseFilter === key ? "solid" : "outline"}
+                    colorPalette={browseFilter === key ? "purple" : "gray"}
+                    onClick={() => setBrowseFilter(key)}
+                  >
+                    {label}
+                  </Button>
+                ))}
+              </Flex>
+            )}
+          </VStack>
+        </Box>
+
+        <Box flex={1} minH={0} overflowY="auto" px={4} py={3} className="trace-scroll-body">
           {listMode === "browse" && loadingBrowse ? (
             <Flex justify="center" py={6}>
               <Spinner size="sm" />
             </Flex>
-          ) : decisionsToShow.length > 0 ? (
+          ) : visibleDecisions.length > 0 ? (
             <VStack gap={2} align="stretch">
-              {decisionsToShow.map((d) => (
+              {visibleDecisions.map((d) => (
                 <RecentDecisionCard
                   key={d.id}
                   decision={d}
                   onClick={() => onDecisionSelect(d)}
+                  onOpenGraph={onOpenGraph ? () => onOpenGraph(d) : undefined}
                   onExportPdf={() => void handleExportAuditPdf(d)}
                   exportingPdf={exportingPdfId === d.id}
                 />
               ))}
+              {hasMoreDecisions && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  colorPalette="gray"
+                  onClick={() => setVisibleCount((c) => c + LIST_PAGE_SIZE)}
+                  mt={1}
+                >
+                  Show more ({decisionsToShow.length - visibleCount} remaining)
+                </Button>
+              )}
             </VStack>
           ) : (
-            <Text color="fg.muted" fontSize="sm" textAlign="center" py={4}>
+            <Text color="fg.muted" fontSize="sm" textAlign="center" py={6}>
               {listMode === "graph"
-                ? "No decisions in graph yet."
+                ? "No decisions in graph yet. Ask the assistant about a customer or switch to All Decisions."
                 : "No decisions match this filter."}
             </Text>
           )}
-        </VStack>
-      </Box>
+        </Box>
+      </Flex>
     );
   }
 
@@ -517,417 +572,465 @@ export function DecisionTracePanel({
   const simpleExplanation = buildSimpleExplanation(decision, causalChain);
 
   return (
-    <Box p={4}>
-      <VStack gap={4} align="stretch">
-        {/* Back button + What-If & Audit PDF Triggers */}
-        <HStack justify="space-between" gap={2} flexWrap="wrap">
-          <Button
-            size="sm"
-            variant="outline"
-            colorPalette="gray"
-            onClick={() => onDecisionSelect(null as unknown as Decision)}
-          >
-            ← Back to list
-          </Button>
-          <HStack gap={2} flexWrap="wrap">
-            {onOpenWhatIf && (
-              <Button
-                size="sm"
-                variant="outline"
-                borderColor="rgba(56, 189, 248, 0.5)"
-                color="#38bdf8"
-                bg="rgba(56, 189, 248, 0.08)"
-                _hover={{ bg: "rgba(56, 189, 248, 0.16)" }}
-                onClick={() => onOpenWhatIf(decision.id)}
-              >
-                Try What-If
-              </Button>
-            )}
+    <Flex direction="column" h="100%" minH={0}>
+      {/* Sticky Detail Header + Tabs */}
+      <Box
+        px={4}
+        pt={3}
+        pb={2.5}
+        borderBottom="1px solid"
+        borderColor="var(--border)"
+        flexShrink={0}
+      >
+        <VStack gap={2.5} align="stretch">
+          <HStack justify="space-between" gap={2} flexWrap="wrap">
             <Button
-              size="sm"
+              size="xs"
               variant="outline"
-              borderColor="rgba(196, 242, 107, 0.5)"
-              color="var(--lime)"
-              bg="rgba(196, 242, 107, 0.08)"
-              _hover={{ bg: "rgba(196, 242, 107, 0.18)" }}
-              loading={exportingPdfId === decision.id}
-              loadingText="PDF..."
-              onClick={() => void handleExportAuditPdf(decision)}
+              colorPalette="gray"
+              onClick={() => onDecisionSelect(null as unknown as Decision)}
             >
-              <LuFileText />
-              Download Audit PDF
+              ← Back
             </Button>
+            <HStack gap={1.5} flexWrap="wrap">
+              {onOpenGraph && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  borderColor="rgba(112, 184, 255, 0.45)"
+                  color="var(--blue)"
+                  bg="rgba(112, 184, 255, 0.08)"
+                  _hover={{ bg: "rgba(112, 184, 255, 0.16)" }}
+                  onClick={() => onOpenGraph(decision)}
+                >
+                  <LuNetwork />
+                  View Graph
+                </Button>
+              )}
+              {onOpenWhatIf && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  borderColor="rgba(56, 189, 248, 0.45)"
+                  color="#38bdf8"
+                  bg="rgba(56, 189, 248, 0.08)"
+                  _hover={{ bg: "rgba(56, 189, 248, 0.16)" }}
+                  onClick={() => onOpenWhatIf(decision.id)}
+                >
+                  What-If
+                </Button>
+              )}
+              <Button
+                size="xs"
+                variant="outline"
+                borderColor="rgba(196, 242, 107, 0.45)"
+                color="var(--lime)"
+                bg="rgba(196, 242, 107, 0.08)"
+                _hover={{ bg: "rgba(196, 242, 107, 0.16)" }}
+                loading={exportingPdfId === decision.id}
+                loadingText="PDF..."
+                onClick={() => void handleExportAuditPdf(decision)}
+              >
+                <LuFileText />
+                Audit PDF
+              </Button>
+            </HStack>
           </HStack>
-        </HStack>
-        {pdfError && (
-          <Text fontSize="xs" color="red.400">
-            {pdfError}
-          </Text>
-        )}
-
-        {/* Decision Header */}
-        <Box>
-          <HStack gap={2} mb={2} flexWrap="wrap">
-            <Badge colorPalette={typeColor} size="lg">
-              {decision.decision_type.replace(/_/g, " ")}
-            </Badge>
-            <Badge colorPalette={categoryColor} variant="outline">
-              {decision.category}
-            </Badge>
-            <Badge
-              colorPalette={
-                decision.status === "approved"
-                  ? "green"
-                  : decision.status === "rejected"
-                    ? "red"
-                    : "yellow"
-              }
-            >
-              {decision.status}
-            </Badge>
-            {decision.is_human_override && (
-              <Badge colorPalette="orange" variant="solid">
-                Human Override
-              </Badge>
-            )}
-            {outcomeBadge && (
-              <Badge colorPalette={outcomeBadge.palette} variant="subtle">
-                {outcomeBadge.label}
-              </Badge>
-            )}
-          </HStack>
-          <Text fontSize="sm" color="fg.muted">
-            {displayTimestamp
-              ? new Date(displayTimestamp).toLocaleString()
-              : "Unknown date"}
-          </Text>
-          <Text fontSize="xs" color="fg.subtle" mt={1}>
-            ID: {decision.id.slice(0, 8)}...
-          </Text>
-        </Box>
-
-        {/* Plain-Language Summary Section */}
-        <Box className="trace-simple-summary-box">
-          <Flex justify="space-between" align="center" gap={2} mb={2} flexWrap="wrap">
-            <Heading size="xs" color="var(--heading)">
-              In Simple Words
-            </Heading>
-            <Badge size="xs" colorPalette="blue" variant="subtle">
-              Plain Summary
-            </Badge>
-          </Flex>
-          <VStack align="stretch" gap={1.5} fontSize="xs">
-            <Text color="var(--heading)" fontWeight="600" lineHeight="1.55">
-              {simpleExplanation.headline}
+          {pdfError && (
+            <Text fontSize="xs" color="red.400">
+              {pdfError}
             </Text>
-            <Text color="var(--text)" lineHeight="1.6">
-              {simpleExplanation.why}
-            </Text>
-            {simpleExplanation.aftermath && (
-              <Text color="var(--muted)" lineHeight="1.55" pt={0.5}>
-                {simpleExplanation.aftermath}
-              </Text>
-            )}
-          </VStack>
-        </Box>
+          )}
 
-        {/* Human Review & Override Audit Block */}
-        {hasReviewData && (
-          <Box className="trace-audit-box">
-            <Flex justify="space-between" align="center" gap={2} mb={1.5} flexWrap="wrap">
-              <Heading size="xs" color="var(--heading)">
-                Human Review
-              </Heading>
+          {/* Compact Decision Header */}
+          <Flex justify="space-between" align="center" gap={2} flexWrap="wrap">
+            <HStack gap={1.5} flexWrap="wrap">
+              <Badge colorPalette={typeColor} size="sm">
+                {decision.decision_type.replace(/_/g, " ")}
+              </Badge>
+              <Badge colorPalette={categoryColor} variant="outline" size="sm">
+                {decision.category}
+              </Badge>
+              <Badge
+                size="sm"
+                colorPalette={
+                  decision.status === "approved"
+                    ? "green"
+                    : decision.status === "rejected"
+                      ? "red"
+                      : "yellow"
+                }
+              >
+                {decision.status}
+              </Badge>
               {decision.is_human_override && (
-                <Badge size="xs" colorPalette="orange" variant="solid">
+                <Badge colorPalette="orange" variant="solid" size="xs">
                   Override
                 </Badge>
               )}
-            </Flex>
-            <VStack align="stretch" gap={1.5} fontSize="xs">
-              {decision.ai_recommendation && (
-                <Text color="var(--muted)">
-                  AI Recommended:{" "}
-                  <Text as="span" fontWeight="600" color="var(--heading)">
-                    {decision.ai_recommendation}
-                  </Text>
-                  {decision.human_decision && (
-                    <>
-                      {" "}
-                      → Human Decided:{" "}
-                      <Text as="span" fontWeight="600" color="var(--heading)">
-                        {decision.human_decision}
-                      </Text>
-                    </>
-                  )}
-                </Text>
+              {outcomeBadge && (
+                <Badge colorPalette={outcomeBadge.palette} variant="subtle" size="xs">
+                  {outcomeBadge.label}
+                </Badge>
               )}
-              {decision.reviewed_by && (
-                <Text color="var(--muted)">
-                  Reviewer:{" "}
-                  <Text as="span" fontWeight="600" color="var(--heading)">
-                    {decision.reviewed_by}
-                  </Text>
-                  {decision.reviewer_role ? ` (${decision.reviewer_role})` : ""}
-                </Text>
-              )}
-              {decision.review_rationale && (
-                <Text color="var(--text)" whiteSpace="pre-wrap" mt={0.5}>
-                  “{decision.review_rationale}”
-                </Text>
-              )}
-            </VStack>
-          </Box>
-        )}
-
-        {/* Real-World Outcome Tracking Block */}
-        <Box className="trace-outcome-box">
-          <Flex justify="space-between" align="center" gap={2} mb={2} flexWrap="wrap">
-            <Heading size="xs" color="var(--heading)">
-              Real-World Outcome
-            </Heading>
-            {outcomeBadge ? (
-              <Badge size="xs" colorPalette={outcomeBadge.palette} variant="solid">
-                {outcomeBadge.label}
-              </Badge>
-            ) : (
-              <Badge size="xs" colorPalette="gray" variant="outline">
-                Not Recorded
-              </Badge>
-            )}
+            </HStack>
+            <Text fontSize="2xs" color="fg.muted">
+              {displayTimestamp ? new Date(displayTimestamp).toLocaleDateString() : ""} ·{" "}
+              {decision.id.slice(0, 8)}
+            </Text>
           </Flex>
 
-          {decision.outcome_recorded_at && (
-            <Text fontSize="xs" color="var(--muted)" mb={2}>
-              Recorded {new Date(decision.outcome_recorded_at).toLocaleString()}
-              {decision.outcome_recorded_by
-                ? ` by ${decision.outcome_recorded_by}`
-                : ""}
-            </Text>
-          )}
-
-          <VStack align="stretch" gap={2}>
-            <Flex gap={1.5} flexWrap="wrap">
-              {OUTCOME_PRESETS.map((preset) => {
-                const active = selectedOutcome === preset.value;
-                return (
-                  <Button
-                    key={preset.value}
-                    size="2xs"
-                    variant={active ? "solid" : "outline"}
-                    colorPalette={active ? preset.palette : "gray"}
-                    onClick={() => setSelectedOutcome(preset.value)}
-                  >
-                    {preset.label}
-                  </Button>
-                );
-              })}
+          {/* Inspector Section Tabs */}
+          <HStack gap={1} className="trace-filter-tabs">
+            {(
+              [
+                ["summary", "Summary"],
+                ["lineage", `Lineage (${(causalChain?.causes?.length || 0) + (causalChain?.effects?.length || 0) + similarDecisions.length})`],
+                ["outcome", "Review & Outcome"],
+              ] as const
+            ).map(([key, label]) => (
               <Button
+                key={key}
                 size="2xs"
-                variant={selectedOutcome === "__custom__" ? "solid" : "outline"}
-                colorPalette={selectedOutcome === "__custom__" ? "purple" : "gray"}
-                onClick={() => setSelectedOutcome("__custom__")}
+                variant={detailTab === key ? "solid" : "ghost"}
+                colorPalette={detailTab === key ? "brand" : "gray"}
+                onClick={() => setDetailTab(key)}
+                flex={1}
               >
-                Custom...
+                {label}
               </Button>
-            </Flex>
+            ))}
+          </HStack>
+        </VStack>
+      </Box>
 
-            {selectedOutcome === "__custom__" && (
-              <Input
-                size="xs"
-                placeholder="Enter custom outcome (e.g. settled_in_full)"
-                value={customOutcome}
-                onChange={(e) => setCustomOutcome(e.target.value)}
-                bg="var(--field-bg)"
-                borderColor="var(--border)"
-                color="var(--text)"
-              />
-            )}
-
-            <Textarea
-              size="xs"
-              rows={2}
-              placeholder="Optional real-world outcome notes..."
-              value={outcomeNotes}
-              onChange={(e) => setOutcomeNotes(e.target.value)}
-            />
-
-            {outcomeError && (
-              <Text fontSize="xs" color="red.400">
-                {outcomeError}
-              </Text>
-            )}
-            {outcomeSuccess && (
-              <Text fontSize="xs" color="green.400">
-                Outcome saved and indexed into vector memory.
-              </Text>
-            )}
-
-            <Flex justify="flex-end">
-              <Button
-                size="xs"
-                colorPalette="brand"
-                onClick={handleSaveOutcome}
-                loading={savingOutcome}
-                loadingText="Saving..."
-              >
-                {decision.real_outcome ? "Update Outcome" : "Record Outcome"}
-              </Button>
-            </Flex>
-          </VStack>
-        </Box>
-
-        <Separator />
-
-        {/* Reasoning */}
-        <Box>
-          <Heading size="sm" mb={2}>
-            Reasoning
-          </Heading>
-          <Box
-            bg="bg.subtle"
-            p={3}
-            borderRadius="md"
-            fontSize="sm"
-            whiteSpace="pre-wrap"
-          >
-            {decision.reasoning || "No reasoning provided."}
-          </Box>
-        </Box>
-
-        {/* Confidence */}
-        <HStack gap={4}>
-          <Box>
-            <Text fontSize="xs" color="fg.muted" mb={1}>
-              Confidence Score
-            </Text>
-            <Text fontWeight="medium">
-              {(decision.confidence ?? decision.confidence_score)
-                ? `${((decision.confidence ?? decision.confidence_score ?? 0) * 100).toFixed(0)}%`
-                : "N/A"}
-            </Text>
-          </Box>
-        </HStack>
-
-        {/* Risk Factors */}
-        {Array.isArray(decision.risk_factors) &&
-          decision.risk_factors.length > 0 && (
-            <Box>
-              <Heading size="sm" mb={2}>
-                Risk Factors
-              </Heading>
-              <Flex gap={2} flexWrap="wrap">
-                {decision.risk_factors.map((factor, idx) => (
-                  <Badge key={idx} colorPalette="orange" variant="subtle">
-                    {String(factor).replace(/_/g, " ")}
-                  </Badge>
-                ))}
+      {/* Scrollable Inspector Body */}
+      <Box flex={1} minH={0} overflowY="auto" px={4} py={3} className="trace-scroll-body">
+        {detailTab === "summary" && (
+          <VStack gap={3.5} align="stretch">
+            <Box className="trace-simple-summary-box">
+              <Flex justify="space-between" align="center" gap={2} mb={2} flexWrap="wrap">
+                <Heading size="xs" color="var(--heading)">
+                  In Simple Words
+                </Heading>
+                <Badge size="xs" colorPalette="blue" variant="subtle">
+                  Plain Summary
+                </Badge>
               </Flex>
-            </Box>
-          )}
-
-        <Separator />
-
-        {/* Causal Chain */}
-        <Box>
-          <Heading size="sm" mb={2}>
-            Causal Chain
-          </Heading>
-          {loading ? (
-            <Flex justify="center" py={4}>
-              <Spinner size="sm" />
-            </Flex>
-          ) : causalChain ? (
-            <VStack gap={2} align="stretch">
-              {/* Causes */}
-              {causalChain.causes && causalChain.causes.length > 0 && (
-                <Box>
-                  <Text fontSize="xs" color="fg.muted" mb={1}>
-                    Caused by ({causalChain.causes.length})
-                  </Text>
-                  {causalChain.causes.map((cause) => (
-                    <DecisionCard
-                      key={cause.id}
-                      decision={cause}
-                      onClick={() => onDecisionSelect(cause)}
-                      direction="cause"
-                    />
-                  ))}
-                </Box>
-              )}
-
-              {/* Effects */}
-              {causalChain.effects && causalChain.effects.length > 0 && (
-                <Box>
-                  <Text fontSize="xs" color="fg.muted" mb={1}>
-                    Led to ({causalChain.effects.length})
-                  </Text>
-                  {causalChain.effects.map((effect) => (
-                    <DecisionCard
-                      key={effect.id}
-                      decision={effect}
-                      onClick={() => onDecisionSelect(effect)}
-                      direction="effect"
-                    />
-                  ))}
-                </Box>
-              )}
-
-              {(!causalChain.causes || causalChain.causes.length === 0) &&
-                (!causalChain.effects || causalChain.effects.length === 0) && (
-                  <Text fontSize="sm" color="fg.muted">
-                    No causal relationships found.
+              <VStack align="stretch" gap={1.5} fontSize="xs">
+                <Text color="var(--heading)" fontWeight="600" lineHeight="1.55">
+                  {simpleExplanation.headline}
+                </Text>
+                <Text color="var(--text)" lineHeight="1.6">
+                  {simpleExplanation.why}
+                </Text>
+                {simpleExplanation.aftermath && (
+                  <Text color="var(--muted)" lineHeight="1.55" pt={0.5}>
+                    {simpleExplanation.aftermath}
                   </Text>
                 )}
-            </VStack>
-          ) : (
-            <Text fontSize="sm" color="fg.muted">
-              No causal chain data.
-            </Text>
-          )}
-        </Box>
+              </VStack>
+            </Box>
 
-        <Separator />
+            <HStack gap={4}>
+              <Box>
+                <Text fontSize="xs" color="fg.muted" mb={0.5}>
+                  Confidence Score
+                </Text>
+                <Text fontWeight="semibold" fontSize="sm">
+                  {(decision.confidence ?? decision.confidence_score)
+                    ? `${((decision.confidence ?? decision.confidence_score ?? 0) * 100).toFixed(0)}%`
+                    : "N/A"}
+                </Text>
+              </Box>
+            </HStack>
 
-        {/* Similar Decisions */}
-        <Box>
-          <Heading size="sm" mb={2}>
-            Similar Decisions
-          </Heading>
-          {loading ? (
-            <Flex justify="center" py={4}>
-              <Spinner size="sm" />
-            </Flex>
-          ) : similarDecisions.length > 0 ? (
-            <VStack gap={2} align="stretch">
-              {similarDecisions.map((similar) => (
-                <SimilarDecisionCard
-                  key={similar.decision.id}
-                  similarDecision={similar}
-                  onClick={() => onDecisionSelect(similar.decision)}
+            {Array.isArray(decision.risk_factors) &&
+              decision.risk_factors.length > 0 && (
+                <Box>
+                  <Heading size="xs" mb={1.5}>
+                    Risk Factors
+                  </Heading>
+                  <Flex gap={1.5} flexWrap="wrap">
+                    {decision.risk_factors.map((factor, idx) => (
+                      <Badge key={idx} colorPalette="orange" variant="subtle" size="sm">
+                        {String(factor).replace(/_/g, " ")}
+                      </Badge>
+                    ))}
+                  </Flex>
+                </Box>
+              )}
+
+            <Box>
+              <Heading size="xs" mb={1.5}>
+                Full Reasoning
+              </Heading>
+              <Box
+                bg="bg.subtle"
+                p={3}
+                borderRadius="md"
+                fontSize="xs"
+                lineHeight="1.6"
+                whiteSpace="pre-wrap"
+                borderWidth="1px"
+                borderColor="var(--border)"
+              >
+                {decision.reasoning || "No reasoning provided."}
+              </Box>
+            </Box>
+          </VStack>
+        )}
+
+        {detailTab === "outcome" && (
+          <VStack gap={3.5} align="stretch">
+            {hasReviewData && (
+              <Box className="trace-audit-box">
+                <Flex justify="space-between" align="center" gap={2} mb={1.5} flexWrap="wrap">
+                  <Heading size="xs" color="var(--heading)">
+                    Human Review
+                  </Heading>
+                  {decision.is_human_override && (
+                    <Badge size="xs" colorPalette="orange" variant="solid">
+                      Override
+                    </Badge>
+                  )}
+                </Flex>
+                <VStack align="stretch" gap={1.5} fontSize="xs">
+                  {decision.ai_recommendation && (
+                    <Text color="var(--muted)">
+                      AI Recommended:{" "}
+                      <Text as="span" fontWeight="600" color="var(--heading)">
+                        {decision.ai_recommendation}
+                      </Text>
+                      {decision.human_decision && (
+                        <>
+                          {" "}
+                          → Human Decided:{" "}
+                          <Text as="span" fontWeight="600" color="var(--heading)">
+                            {decision.human_decision}
+                          </Text>
+                        </>
+                      )}
+                    </Text>
+                  )}
+                  {decision.reviewed_by && (
+                    <Text color="var(--muted)">
+                      Reviewer:{" "}
+                      <Text as="span" fontWeight="600" color="var(--heading)">
+                        {decision.reviewed_by}
+                      </Text>
+                      {decision.reviewer_role ? ` (${decision.reviewer_role})` : ""}
+                    </Text>
+                  )}
+                  {decision.review_rationale && (
+                    <Text color="var(--text)" whiteSpace="pre-wrap" mt={0.5}>
+                      “{decision.review_rationale}”
+                    </Text>
+                  )}
+                </VStack>
+              </Box>
+            )}
+
+            <Box className="trace-outcome-box">
+              <Flex justify="space-between" align="center" gap={2} mb={2} flexWrap="wrap">
+                <Heading size="xs" color="var(--heading)">
+                  Real-World Outcome
+                </Heading>
+                {outcomeBadge ? (
+                  <Badge size="xs" colorPalette={outcomeBadge.palette} variant="solid">
+                    {outcomeBadge.label}
+                  </Badge>
+                ) : (
+                  <Badge size="xs" colorPalette="gray" variant="outline">
+                    Not Recorded
+                  </Badge>
+                )}
+              </Flex>
+
+              {decision.outcome_recorded_at && (
+                <Text fontSize="xs" color="var(--muted)" mb={2}>
+                  Recorded {new Date(decision.outcome_recorded_at).toLocaleString()}
+                  {decision.outcome_recorded_by
+                    ? ` by ${decision.outcome_recorded_by}`
+                    : ""}
+                </Text>
+              )}
+
+              <VStack align="stretch" gap={2}>
+                <Flex gap={1.5} flexWrap="wrap">
+                  {OUTCOME_PRESETS.map((preset) => {
+                    const active = selectedOutcome === preset.value;
+                    return (
+                      <Button
+                        key={preset.value}
+                        size="2xs"
+                        variant={active ? "solid" : "outline"}
+                        colorPalette={active ? preset.palette : "gray"}
+                        onClick={() => setSelectedOutcome(preset.value)}
+                      >
+                        {preset.label}
+                      </Button>
+                    );
+                  })}
+                  <Button
+                    size="2xs"
+                    variant={selectedOutcome === "__custom__" ? "solid" : "outline"}
+                    colorPalette={selectedOutcome === "__custom__" ? "purple" : "gray"}
+                    onClick={() => setSelectedOutcome("__custom__")}
+                  >
+                    Custom...
+                  </Button>
+                </Flex>
+
+                {selectedOutcome === "__custom__" && (
+                  <Input
+                    size="xs"
+                    placeholder="Enter custom outcome (e.g. settled_in_full)"
+                    value={customOutcome}
+                    onChange={(e) => setCustomOutcome(e.target.value)}
+                    bg="var(--field-bg)"
+                    borderColor="var(--border)"
+                    color="var(--text)"
+                  />
+                )}
+
+                <Textarea
+                  size="xs"
+                  rows={2}
+                  placeholder="Optional real-world outcome notes..."
+                  value={outcomeNotes}
+                  onChange={(e) => setOutcomeNotes(e.target.value)}
                 />
-              ))}
-            </VStack>
-          ) : (
-            <Text fontSize="sm" color="fg.muted">
-              No similar decisions found.
-            </Text>
-          )}
-        </Box>
-      </VStack>
-    </Box>
+
+                {outcomeError && (
+                  <Text fontSize="xs" color="red.400">
+                    {outcomeError}
+                  </Text>
+                )}
+                {outcomeSuccess && (
+                  <Text fontSize="xs" color="green.400">
+                    Outcome saved and indexed into vector memory.
+                  </Text>
+                )}
+
+                <Flex justify="flex-end">
+                  <Button
+                    size="xs"
+                    colorPalette="brand"
+                    onClick={handleSaveOutcome}
+                    loading={savingOutcome}
+                    loadingText="Saving..."
+                  >
+                    {decision.real_outcome ? "Update Outcome" : "Record Outcome"}
+                  </Button>
+                </Flex>
+              </VStack>
+            </Box>
+          </VStack>
+        )}
+
+        {detailTab === "lineage" && (
+          <VStack gap={3.5} align="stretch">
+            <Box>
+              <Heading size="xs" mb={2}>
+                Causal Chain
+              </Heading>
+              {loading ? (
+                <Flex justify="center" py={4}>
+                  <Spinner size="sm" />
+                </Flex>
+              ) : causalChain ? (
+                <VStack gap={2} align="stretch">
+                  {causalChain.causes && causalChain.causes.length > 0 && (
+                    <Box>
+                      <Text fontSize="xs" color="fg.muted" mb={1}>
+                        Caused by ({causalChain.causes.length})
+                      </Text>
+                      {causalChain.causes.map((cause) => (
+                        <DecisionCard
+                          key={cause.id}
+                          decision={cause}
+                          onClick={() => onDecisionSelect(cause)}
+                          direction="cause"
+                        />
+                      ))}
+                    </Box>
+                  )}
+
+                  {causalChain.effects && causalChain.effects.length > 0 && (
+                    <Box>
+                      <Text fontSize="xs" color="fg.muted" mb={1}>
+                        Led to ({causalChain.effects.length})
+                      </Text>
+                      {causalChain.effects.map((effect) => (
+                        <DecisionCard
+                          key={effect.id}
+                          decision={effect}
+                          onClick={() => onDecisionSelect(effect)}
+                          direction="effect"
+                        />
+                      ))}
+                    </Box>
+                  )}
+
+                  {(!causalChain.causes || causalChain.causes.length === 0) &&
+                    (!causalChain.effects || causalChain.effects.length === 0) && (
+                      <Text fontSize="xs" color="fg.muted">
+                        No causal relationships found.
+                      </Text>
+                    )}
+                </VStack>
+              ) : (
+                <Text fontSize="xs" color="fg.muted">
+                  No causal chain data.
+                </Text>
+              )}
+            </Box>
+
+            <Separator />
+
+            <Box>
+              <Heading size="xs" mb={2}>
+                Similar Precedents
+              </Heading>
+              {loading ? (
+                <Flex justify="center" py={4}>
+                  <Spinner size="sm" />
+                </Flex>
+              ) : similarDecisions.length > 0 ? (
+                <VStack gap={2} align="stretch">
+                  {similarDecisions.map((similar) => (
+                    <SimilarDecisionCard
+                      key={similar.decision.id}
+                      similarDecision={similar}
+                      onClick={() => onDecisionSelect(similar.decision)}
+                    />
+                  ))}
+                </VStack>
+              ) : (
+                <Text fontSize="xs" color="fg.muted">
+                  No similar decisions found.
+                </Text>
+              )}
+            </Box>
+          </VStack>
+        )}
+      </Box>
+    </Flex>
   );
 }
 
-// Recent decision card for the list view
+// Compact decision card for the list view
 function RecentDecisionCard({
   decision,
   onClick,
+  onOpenGraph,
   onExportPdf,
   exportingPdf = false,
 }: {
   decision: Decision;
   onClick: () => void;
+  onOpenGraph?: () => void;
   onExportPdf?: () => void;
   exportingPdf?: boolean;
 }) {
@@ -942,23 +1045,24 @@ function RecentDecisionCard({
   return (
     <Box
       bg="bg.subtle"
-      p={3}
+      px={3}
+      py={2.5}
       borderRadius="md"
       cursor="pointer"
-      _hover={{ bg: "bg.emphasized", borderColor: "border.default" }}
+      _hover={{ bg: "bg.emphasized", borderColor: "var(--control-border)" }}
       onClick={onClick}
       borderLeftWidth="3px"
       borderLeftColor={`${typeColor}.400`}
       borderWidth="1px"
-      borderColor="border.default"
+      borderColor="var(--border)"
       transition="all 0.15s ease"
     >
-      <HStack justify="space-between" mb={1.5} flexWrap="wrap" gap={1}>
+      <HStack justify="space-between" mb={1} gap={1.5} flexWrap="wrap">
         <HStack gap={1.5} flexWrap="wrap">
-          <Badge size="sm" colorPalette={typeColor} variant="solid">
+          <Badge size="xs" colorPalette={typeColor} variant="solid">
             {decision.decision_type.replace(/_/g, " ")}
           </Badge>
-          <Badge size="sm" colorPalette={categoryColor} variant="outline">
+          <Badge size="xs" colorPalette={categoryColor} variant="outline">
             {decision.category}
           </Badge>
           {decision.is_human_override && (
@@ -972,14 +1076,27 @@ function RecentDecisionCard({
             </Badge>
           )}
         </HStack>
-        <HStack gap={2}>
+        <HStack gap={1.5}>
           {(decision.confidence ?? decision.confidence_score) && (
-            <Text fontSize="xs" color="fg.muted" fontWeight="medium">
-              {(
-                (decision.confidence ?? decision.confidence_score ?? 0) * 100
-              ).toFixed(0)}
-              % conf
+            <Text fontSize="2xs" color="fg.muted" fontWeight="semibold">
+              {((decision.confidence ?? decision.confidence_score ?? 0) * 100).toFixed(0)}%
             </Text>
+          )}
+          {onOpenGraph && (
+            <Button
+              size="2xs"
+              variant="outline"
+              borderColor="rgba(112, 184, 255, 0.35)"
+              color="var(--blue)"
+              title="Open Context Graph"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenGraph();
+              }}
+            >
+              <LuNetwork size={11} />
+              Graph
+            </Button>
           )}
           {onExportPdf && (
             <Button
@@ -1001,19 +1118,19 @@ function RecentDecisionCard({
           )}
         </HStack>
       </HStack>
-      <Text fontSize="xs" color="fg.default" lineHeight="1.5" lineClamp={2} my={1}>
-        {decision.reasoning?.slice(0, 140) || "No reasoning"}
-        {decision.reasoning && decision.reasoning.length > 140 ? "..." : ""}
+      <Text fontSize="xs" color="fg.default" lineHeight="1.4" lineClamp={1}>
+        {decision.reasoning?.slice(0, 120) || "No reasoning"}
+        {decision.reasoning && decision.reasoning.length > 120 ? "..." : ""}
       </Text>
-      <HStack justify="space-between" mt={2} flexWrap="wrap" gap={1}>
-        <Text fontSize="xs" color="fg.subtle">
+      <HStack justify="space-between" mt={1} gap={1}>
+        <Text fontSize="2xs" color="fg.subtle">
           {displayDate ? new Date(displayDate).toLocaleDateString() : ""}
           {decision.reviewed_by ? ` · ${decision.reviewed_by}` : ""}
         </Text>
         {Array.isArray(decision.risk_factors) &&
           decision.risk_factors.length > 0 && (
-            <Badge size="sm" colorPalette="orange" variant="subtle">
-              {decision.risk_factors.length} risk factor{decision.risk_factors.length !== 1 ? "s" : ""}
+            <Badge size="xs" colorPalette="orange" variant="subtle">
+              {decision.risk_factors.length} risk{decision.risk_factors.length !== 1 ? "s" : ""}
             </Badge>
           )}
       </HStack>
