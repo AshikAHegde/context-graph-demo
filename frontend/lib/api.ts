@@ -1,9 +1,6 @@
 import axios from "axios";
 
-// Leave this empty by default so browser requests stay on the frontend origin.
-// next.config.js proxies API and health requests to the local backend during
-// development, which also makes a single public frontend tunnel work.
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "";
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 const api = axios.create({
   baseURL: API_BASE_URL,
