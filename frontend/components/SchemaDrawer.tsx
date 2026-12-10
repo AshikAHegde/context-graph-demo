@@ -75,13 +75,13 @@ export function SchemaDrawer({ open, onOpenChange }: SchemaDrawerProps) {
                   <Heading size="md" mb={3}>
                     Overview
                   </Heading>
-                  <Text color="gray.300" mb={3}>
+                  <Text color="fg.muted" mb={3}>
                     Context Graph is an AI-powered decision tracing system
                     designed for financial institutions. It captures, stores,
                     and analyzes the reasoning behind every decision made by AI
                     agents and human operators.
                   </Text>
-                  <Text color="gray.300" mb={4}>
+                  <Text color="fg.muted" mb={4}>
                     Using a knowledge graph powered by Neo4j, the system
                     maintains full context and provenance for decisions,
                     enabling transparency, auditability, and continuous
@@ -141,8 +141,7 @@ export function SchemaDrawer({ open, onOpenChange }: SchemaDrawerProps) {
                         </Text>
                         <Text
                           fontSize="sm"
-                          color="gray.600"
-                          _dark={{ color: "gray.400" }}
+                          color="fg.muted"
                         >
                           The graph intelligence platform
                         </Text>
@@ -233,7 +232,7 @@ export function SchemaDrawer({ open, onOpenChange }: SchemaDrawerProps) {
                   <Heading size="md" mb={3}>
                     Graph Schema
                   </Heading>
-                  <Text color="gray.600" mb={4}>
+                  <Text color="fg.muted" mb={4}>
                     The context graph contains the following entity types and
                     their relationships. This schema visualization shows how
                     data is connected in the knowledge graph.
@@ -253,7 +252,7 @@ export function SchemaDrawer({ open, onOpenChange }: SchemaDrawerProps) {
                         alignItems="center"
                         justifyContent="center"
                       >
-                        <Text color="gray.500">Loading schema...</Text>
+                        <Text color="fg.muted">Loading schema...</Text>
                       </Box>
                     ) : schemaData ? (
                       <ContextGraphView
@@ -268,7 +267,7 @@ export function SchemaDrawer({ open, onOpenChange }: SchemaDrawerProps) {
                         alignItems="center"
                         justifyContent="center"
                       >
-                        <Text color="gray.500">
+                        <Text color="fg.muted">
                           Failed to load schema. Please try again.
                         </Text>
                       </Box>
@@ -367,8 +366,8 @@ function FeatureItem({
         {number}
       </Box>
       <Box>
-        <Text fontWeight="medium" color="white">{title}</Text>
-        <Text fontSize="sm" color="gray.300">
+        <Text fontWeight="medium" color="fg.default">{title}</Text>
+        <Text fontSize="sm" color="fg.muted">
           {description}
         </Text>
       </Box>
@@ -395,7 +394,7 @@ function EntityType({
       >
         {name}
       </Badge>
-      <Text fontSize="sm" color="gray.300">
+      <Text fontSize="sm" color="fg.muted">
         {description}
       </Text>
     </HStack>

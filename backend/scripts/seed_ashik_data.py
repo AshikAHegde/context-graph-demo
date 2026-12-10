@@ -38,7 +38,14 @@ class AshikDataSeeder:
         self.driver.close()
 
     def get_embedding(self, text: str) -> list[float]:
-        """Generate 768-dim Gemini text embedding with automatic multi-key failover."""
+        """Create a Gemini embedding or a deterministic local placeholder."""
+        if os.getenv("ASHIK_SEED_OFFLINE_EMBEDDINGS", "").lower() in {
+            "1",
+            "true",
+            "yes",
+        }:
+            return self.get_local_embedding(text)
+
         try:
             config_params = types.EmbedContentConfig(output_dimensionality=self.embedding_dimensions)
             resp = gemini_pool.embed_content(
@@ -49,10 +56,13 @@ class AshikDataSeeder:
             return resp.embeddings[0].values
         except Exception as e:
             print(f"Warning: All Gemini API keys failed during embedding generation ({e}), using normalized pseudo-vector.")
-        
-        # Fallback reproducible deterministic vector if API is unreachable
-        random.seed(abs(hash(text)) % (2**32))
-        vec = [random.gauss(0, 1) for _ in range(self.embedding_dimensions)]
+
+        return self.get_local_embedding(text)
+
+    def get_local_embedding(self, text: str) -> list[float]:
+        """Create a deterministic local placeholder vector without sending text externally."""
+        rng = random.Random(text)
+        vec = [rng.gauss(0, 1) for _ in range(self.embedding_dimensions)]
         norm = sum(x**2 for x in vec) ** 0.5
         return [x / norm for x in vec]
 
@@ -752,7 +762,16 @@ class AshikDataSeeder:
         print("  - Organizations: 5edi Technologies Pvt Ltd, HDFC Bank, Zerodha, ICICI, Razorpay, Vertex Global AI")
         print("  - Accounts: HDFC Checking, Zerodha Trading Demat, ICICI Forex EEFC Account")
         print("  - Policies: RBI FEMA Software Export, Tier-1 Prime Credit, SEBI MTF Leverage, NPCI UPI Velocity")
-        print("  - Decisions: 4 Multi-Hop Decision Traces with full reasoning & 768-dim Gemini embeddings")
+        embedding_label = (
+            "local placeholder vectors"
+            if os.getenv("ASHIK_SEED_OFFLINE_EMBEDDINGS", "").lower()
+            in {"1", "true", "yes"}
+            else "Gemini embeddings"
+        )
+        print(
+            "  - Decisions: 4 Multi-Hop Decision Traces with full reasoning & "
+            f"{embedding_label}"
+        )
         print("  - Causal Chains: INFLUENCED, PRECEDENT_FOR, CAUSED relationships linking decisions")
         print("  - Transactions: SWIFT Forex wire, Salary credit, Demat stock purchase, UPI tech vendor payments")
         print("  - Alerts & Tickets: Resolved velocity alert and closed margin expansion ticket")

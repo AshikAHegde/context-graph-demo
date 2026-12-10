@@ -14,24 +14,28 @@ import {
 } from "@chakra-ui/react";
 import type { GraphData, GraphNode, GraphRelationship } from "@/lib/api";
 import { expandNode, getRelationshipsBetween } from "@/lib/api";
+import dynamic from "next/dynamic";
+import type {
+  Graph3DNode,
+  Graph3DRelationship,
+  Graph3DViewProps,
+} from "./Graph3DView";
+
+const Graph3D = dynamic<Graph3DViewProps>(
+  () => import("./Graph3DView").then((module) => module.Graph3DView),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="graph-3d-loading" role="status">
+        Preparing 3D graph...
+      </div>
+    ),
+  },
+);
 
 // NVL types
-interface NvlNode {
-  id: string;
-  caption?: string;
-  color?: string;
-  size?: number;
-  selected?: boolean;
-}
-
-interface NvlRelationship {
-  id: string;
-  from: string;
-  to: string;
-  caption?: string;
-  color?: string;
-  selected?: boolean;
-}
+type NvlNode = Graph3DNode;
+type NvlRelationship = Graph3DRelationship;
 
 // Node color mapping by label
 const NODE_COLORS: Record<string, string> = {
@@ -83,6 +87,8 @@ interface ContextGraphViewProps {
   onDecisionNodesChange?: (decisions: GraphNode[]) => void;
   onDecisionNodeClick?: (node: GraphNode) => void;
   selectedNodeId?: string;
+  viewMode?: "2d" | "3d";
+  theme?: "light" | "dark";
   height?: string;
   showLegend?: boolean;
 }
@@ -94,6 +100,8 @@ export function ContextGraphView({
   onDecisionNodesChange,
   onDecisionNodeClick,
   selectedNodeId,
+  viewMode = "2d",
+  theme = "dark",
   height = "100%",
   showLegend = true,
 }: ContextGraphViewProps) {
@@ -337,10 +345,10 @@ export function ContextGraphView({
         gap={4}
         p={8}
       >
-        <Text color="gray.500" textAlign="center">
+        <Text color="fg.muted" textAlign="center">
           No graph data to display.
         </Text>
-        <Text color="gray.400" fontSize="sm" textAlign="center">
+        <Text color="fg.subtle" fontSize="sm" textAlign="center">
           Use the AI assistant to search for customers or decisions to visualize
           the context graph.
         </Text>
@@ -388,7 +396,8 @@ export function ContextGraphView({
           top={2}
           right={2}
           zIndex={10}
-          bg="gray.900"
+          bg="bg.surface"
+          className="graph-properties-panel"
           borderRadius="lg"
           p={3.5}
           maxW="300px"
@@ -396,20 +405,25 @@ export function ContextGraphView({
           overflow="auto"
           boxShadow="xl"
           borderWidth="1px"
-          borderColor="whiteAlpha.200"
+          borderColor="border.default"
         >
           <Flex justify="space-between" align="center" mb={2.5}>
-            <Heading size="xs" color="white" fontWeight="bold">
+            <Heading size="xs" color="fg.default" fontWeight="bold">
               {selectedElement.type === "node" ? "Node" : "Relationship"}{" "}
               Properties
             </Heading>
-            <CloseButton size="xs" color="gray.400" _hover={{ color: "white", bg: "whiteAlpha.200" }} onClick={handleClosePanel} />
+            <CloseButton
+              size="xs"
+              color="fg.subtle"
+              _hover={{ color: "fg.default", bg: "bg.subtle" }}
+              onClick={handleClosePanel}
+            />
           </Flex>
 
           {selectedElement.type === "node" && (
             <VStack align="stretch" gap={2.5}>
               <HStack>
-                <Text fontSize="xs" fontWeight="semibold" color="gray.300">
+                <Text fontSize="xs" fontWeight="semibold" color="fg.muted">
                   Labels:
                 </Text>
                 <Flex gap={1} flexWrap="wrap">
@@ -428,7 +442,7 @@ export function ContextGraphView({
                 </Flex>
               </HStack>
               <Box>
-                <Text fontSize="xs" fontWeight="semibold" color="gray.300" mb={1.5}>
+                <Text fontSize="xs" fontWeight="semibold" color="fg.muted" mb={1.5}>
                   Properties:
                 </Text>
                 <VStack align="stretch" gap={1.5}>
@@ -439,17 +453,17 @@ export function ContextGraphView({
                     .map(([key, value]) => (
                     <Box
                       key={key}
-                      bg="blackAlpha.500"
+                      bg="bg.subtle"
                       p={2}
                       borderRadius="md"
                       borderWidth="1px"
-                      borderColor="whiteAlpha.100"
+                      borderColor="border.default"
                     >
                       <Text fontWeight="semibold" color="purple.300" fontSize="2xs" textTransform="uppercase" letterSpacing="wider">
                         {key}
                       </Text>
                       <Text
-                        color="gray.100"
+                        color="fg.default"
                         fontSize="xs"
                         wordBreak="break-word"
                         whiteSpace="pre-wrap"
@@ -470,26 +484,26 @@ export function ContextGraphView({
           {selectedElement.type === "relationship" && (
             <VStack align="stretch" gap={2.5}>
               <HStack>
-                <Text fontSize="xs" fontWeight="semibold" color="gray.300">
+                <Text fontSize="xs" fontWeight="semibold" color="fg.muted">
                   Type:
                 </Text>
                 <Badge size="sm" colorPalette="purple" variant="solid">
                   {(selectedElement.data as GraphRelationship).type}
                 </Badge>
               </HStack>
-              <Box bg="blackAlpha.500" p={2} borderRadius="md" borderWidth="1px" borderColor="whiteAlpha.100">
-                <Text fontSize="2xs" fontWeight="semibold" color="gray.400" textTransform="uppercase">
+              <Box bg="bg.subtle" p={2} borderRadius="md" borderWidth="1px" borderColor="border.default">
+                <Text fontSize="2xs" fontWeight="semibold" color="fg.subtle" textTransform="uppercase">
                   From:
                 </Text>
-                <Text fontSize="xs" color="gray.100" wordBreak="break-all" mt={0.5}>
+                <Text fontSize="xs" color="fg.default" wordBreak="break-all" mt={0.5}>
                   {(selectedElement.data as GraphRelationship).startNodeId}
                 </Text>
               </Box>
-              <Box bg="blackAlpha.500" p={2} borderRadius="md" borderWidth="1px" borderColor="whiteAlpha.100">
-                <Text fontSize="2xs" fontWeight="semibold" color="gray.400" textTransform="uppercase">
+              <Box bg="bg.subtle" p={2} borderRadius="md" borderWidth="1px" borderColor="border.default">
+                <Text fontSize="2xs" fontWeight="semibold" color="fg.subtle" textTransform="uppercase">
                   To:
                 </Text>
-                <Text fontSize="xs" color="gray.100" wordBreak="break-all" mt={0.5}>
+                <Text fontSize="xs" color="fg.default" wordBreak="break-all" mt={0.5}>
                   {(selectedElement.data as GraphRelationship).endNodeId}
                 </Text>
               </Box>
@@ -497,7 +511,7 @@ export function ContextGraphView({
                 (selectedElement.data as GraphRelationship).properties,
               ).length > 0 && (
                 <Box>
-                  <Text fontSize="xs" fontWeight="semibold" color="gray.300" mb={1.5}>
+                  <Text fontSize="xs" fontWeight="semibold" color="fg.muted" mb={1.5}>
                     Properties:
                   </Text>
                   <VStack align="stretch" gap={1.5}>
@@ -506,16 +520,16 @@ export function ContextGraphView({
                     ).map(([key, value]) => (
                       <Box
                         key={key}
-                        bg="blackAlpha.500"
+                        bg="bg.subtle"
                         p={2}
                         borderRadius="md"
                         borderWidth="1px"
-                        borderColor="whiteAlpha.100"
+                        borderColor="border.default"
                       >
                         <Text fontWeight="semibold" color="purple.300" fontSize="2xs" textTransform="uppercase" letterSpacing="wider">
                           {key}
                         </Text>
-                        <Text color="gray.100" fontSize="xs" wordBreak="break-word" mt={0.5}>
+                        <Text color="fg.default" fontSize="xs" wordBreak="break-word" mt={0.5}>
                           {typeof value === "object"
                             ? JSON.stringify(value, null, 2)
                             : String(value)}
@@ -532,21 +546,16 @@ export function ContextGraphView({
 
       {/* Instructions */}
       <Box
+        className="graph-instructions"
         position="absolute"
         bottom={2}
         left={2}
         zIndex={10}
-        bg="blackAlpha.700"
-        borderRadius="md"
-        px={2.5}
-        py={1.5}
-        boxShadow="sm"
-        borderWidth="1px"
-        borderColor="whiteAlpha.200"
       >
-        <Text fontSize="xs" color="gray.300">
-          Scroll to zoom | Drag canvas to pan | Drag nodes to move | Click to
-          inspect | Double-click to expand
+        <Text fontSize="xs" color="fg.muted">
+          {viewMode === "3d"
+            ? "Drag to orbit | Scroll to zoom | Click to inspect | Double-click to expand"
+            : "Scroll to zoom | Drag canvas to pan | Drag nodes to move | Click to inspect | Double-click to expand"}
         </Text>
       </Box>
 
@@ -574,14 +583,26 @@ export function ContextGraphView({
 
       {/* Graph Container */}
       <Box h="100%" w="100%">
-        <NvlGraph
-          nodes={nvlData.nodes}
-          relationships={nvlData.relationships}
-          onNodeClick={handleNodeClick}
-          onNodeDoubleClick={handleNodeDoubleClick}
-          onRelationshipClick={handleRelationshipClick}
-          onCanvasClick={handleCanvasClick}
-        />
+        {viewMode === "3d" ? (
+          <Graph3D
+            nodes={nvlData.nodes}
+            relationships={nvlData.relationships}
+            theme={theme}
+            onNodeClick={handleNodeClick}
+            onNodeDoubleClick={handleNodeDoubleClick}
+            onRelationshipClick={handleRelationshipClick}
+            onCanvasClick={handleCanvasClick}
+          />
+        ) : (
+          <NvlGraph
+            nodes={nvlData.nodes}
+            relationships={nvlData.relationships}
+            onNodeClick={handleNodeClick}
+            onNodeDoubleClick={handleNodeDoubleClick}
+            onRelationshipClick={handleRelationshipClick}
+            onCanvasClick={handleCanvasClick}
+          />
+        )}
       </Box>
     </Box>
   );
@@ -627,7 +648,7 @@ function NvlGraph({
   if (!NvlComponent) {
     return (
       <Flex h="100%" align="center" justify="center">
-        <Text color="gray.500">Loading graph visualization...</Text>
+        <Text color="fg.muted">Loading graph visualization...</Text>
       </Flex>
     );
   }

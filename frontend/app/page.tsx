@@ -1,26 +1,44 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
+import { Box, Button, Menu, Portal } from "@chakra-ui/react";
 import {
-  Box,
-  Flex,
-  Heading,
-  Text,
-  Container,
-  Grid,
-  GridItem,
-  Button,
-  Menu,
-  Portal,
-} from "@chakra-ui/react";
-import { LuMenu } from "react-icons/lu";
+  LuActivity,
+  LuArrowUpRight,
+  LuBox,
+  LuBookOpen,
+  LuChevronLeft,
+  LuChevronRight,
+  LuDatabase,
+  LuGithub,
+  LuGitBranch,
+  LuMenu,
+  LuMoon,
+  LuNetwork,
+  LuSquare,
+  LuShieldCheck,
+  LuSparkles,
+  LuSun,
+} from "react-icons/lu";
 import dynamic from "next/dynamic";
+import { useTheme } from "next-themes";
 import { ChatInterface } from "@/components/ChatInterface";
 import { DecisionTracePanel } from "@/components/DecisionTracePanel";
 import { SchemaDrawer } from "@/components/SchemaDrawer";
-import type { Decision, GraphData, GraphNode, ChatMessage } from "@/lib/api";
+import {
+  getBackendHealth,
+  type Decision,
+  type GraphData,
+  type GraphNode,
+  type ChatMessage,
+} from "@/lib/api";
 
-// Helper to convert a GraphNode to a Decision object
+type ConnectionStatus =
+  | "checking"
+  | "connected"
+  | "database-unavailable"
+  | "backend-unavailable";
+
 function graphNodeToDecision(node: GraphNode): Decision {
   const props = node.properties;
   return {
@@ -37,7 +55,6 @@ function graphNodeToDecision(node: GraphNode): Decision {
   };
 }
 
-// Dynamic import for NVL to avoid SSR issues
 const ContextGraphView = dynamic(
   () =>
     import("@/components/ContextGraphView").then((mod) => mod.ContextGraphView),
@@ -45,15 +62,51 @@ const ContextGraphView = dynamic(
 );
 
 export default function Home() {
+  const { resolvedTheme, setTheme } = useTheme();
+  const [themeMounted, setThemeMounted] = useState(false);
+  const isLightTheme = themeMounted && resolvedTheme === "light";
   const [selectedDecision, setSelectedDecision] = useState<Decision | null>(
     null,
   );
+  const [graphViewMode, setGraphViewMode] = useState<"2d" | "3d">("2d");
   const [graphData, setGraphData] = useState<GraphData | null>(null);
   const [graphDecisions, setGraphDecisions] = useState<Decision[]>([]);
+  const [leftPanelCollapsed, setLeftPanelCollapsed] = useState(false);
+  const [rightPanelCollapsed, setRightPanelCollapsed] = useState(false);
   const [conversationHistory, setConversationHistory] = useState<ChatMessage[]>(
     [],
   );
-  const [schemaDrawerOpen, setSchemaDrawerOpen] = useState(true);
+  const [schemaDrawerOpen, setSchemaDrawerOpen] = useState(false);
+  const [connectionStatus, setConnectionStatus] =
+    useState<ConnectionStatus>("checking");
+  const [checkingConnection, setCheckingConnection] = useState(false);
+
+  useEffect(() => {
+    setThemeMounted(true);
+  }, []);
+
+  const checkConnection = useCallback(async () => {
+    setCheckingConnection(true);
+    try {
+      const health = await getBackendHealth();
+      setConnectionStatus(
+        health.neo4j_connected ? "connected" : "database-unavailable",
+      );
+    } catch (error) {
+      console.error("Failed to check backend health:", error);
+      setConnectionStatus("backend-unavailable");
+    } finally {
+      setCheckingConnection(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkConnection();
+    const intervalId = window.setInterval(() => {
+      void checkConnection();
+    }, 15000);
+    return () => window.clearInterval(intervalId);
+  }, [checkConnection]);
 
   const handleDecisionSelect = useCallback((decision: Decision) => {
     setSelectedDecision(decision);
@@ -67,143 +120,106 @@ export default function Home() {
     console.log("Node clicked:", nodeId, labels);
   }, []);
 
-  // Handle when decision nodes in the graph change
   const handleDecisionNodesChange = useCallback(
     (decisionNodes: GraphNode[]) => {
-      const decisions = decisionNodes.map(graphNodeToDecision);
-      setGraphDecisions(decisions);
+      setGraphDecisions(decisionNodes.map(graphNodeToDecision));
     },
     [],
   );
 
-  // Handle when a decision node is clicked in the graph
   const handleDecisionNodeClick = useCallback((node: GraphNode) => {
-    const decision = graphNodeToDecision(node);
-    setSelectedDecision(decision);
+    setSelectedDecision(graphNodeToDecision(node));
   }, []);
 
+  const connectionLabel: Record<ConnectionStatus, string> = {
+    checking: "Checking",
+    connected: "Connected",
+    "database-unavailable": "Database offline",
+    "backend-unavailable": "Backend offline",
+  };
+
+  const graphEmptyState = {
+    checking: {
+      title: "Checking database connection",
+      detail: "Looking for your backend and Neo4j database.",
+    },
+    connected: {
+      title: "No graph loaded yet",
+      detail: "Ask the assistant to search for a person, account, or decision.",
+    },
+    "database-unavailable": {
+      title: "Neo4j is not connected",
+      detail:
+        "The backend is running, but it cannot reach Neo4j. Check NEO4J_URI, DNS/network access, credentials, and that the database is online.",
+    },
+    "backend-unavailable": {
+      title: "Backend is unavailable",
+      detail:
+        "Start the backend from the repository root with `make dev-backend`, then check the connection again.",
+    },
+  } satisfies Record<ConnectionStatus, { title: string; detail: string }>;
+
   return (
-    <Box minH="100vh" bg="bg.canvas">
-      {/* Schema Drawer */}
+    <Box className="app-shell">
       <SchemaDrawer
         open={schemaDrawerOpen}
         onOpenChange={setSchemaDrawerOpen}
       />
 
-      {/* Header */}
-      <Box
-        as="header"
-        bg="bg.surface"
-        borderBottomWidth="1px"
-        borderColor="border.default"
-        py={{ base: 2, md: 4 }}
-        px={{ base: 3, md: 6 }}
-      >
-        <Container maxW="container.2xl">
-          <Flex justify="space-between" align="center">
-            <Flex align="center" gap={3}>
-              {/* Neo4j Logo */}
-              <a
-                href="https://neo4j.com"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                <Box
-                  width={{ base: "32px", md: "40px" }}
-                  height={{ base: "32px", md: "40px" }}
-                  flexShrink={0}
-                >
-                  <svg viewBox="0 0 100 100" width="100%" height="100%">
-                    <circle cx="50" cy="50" r="48" fill="#018BFF" />
-                    <g fill="white">
-                      <circle cx="50" cy="30" r="8" />
-                      <circle cx="30" cy="65" r="8" />
-                      <circle cx="70" cy="65" r="8" />
-                      <line
-                        x1="50"
-                        y1="38"
-                        x2="33"
-                        y2="58"
-                        stroke="white"
-                        strokeWidth="3"
-                      />
-                      <line
-                        x1="50"
-                        y1="38"
-                        x2="67"
-                        y2="58"
-                        stroke="white"
-                        strokeWidth="3"
-                      />
-                      <line
-                        x1="38"
-                        y1="65"
-                        x2="62"
-                        y2="65"
-                        stroke="white"
-                        strokeWidth="3"
-                      />
-                    </g>
-                  </svg>
-                </Box>
-              </a>
-              <Box>
-                <Heading size={{ base: "md", md: "lg" }} color="brand.600">
-                  Context Graph
-                </Heading>
-                <Text
-                  color="gray.400"
-                  fontSize="sm"
-                  display={{ base: "none", md: "block" }}
-                >
-                  AI-powered decision tracing with Neo4j
-                </Text>
-              </Box>
-            </Flex>
+      <header className="topbar">
+        <div className="topbar-inner">
+          <a className="brand" href="/" aria-label="Context Graph home">
+            <span className="brand-mark">
+              <LuNetwork aria-hidden="true" />
+            </span>
+            <span className="brand-copy">
+              <span className="brand-name">context<span>graph</span></span>
+              <span className="brand-caption">DECISION INTELLIGENCE</span>
+            </span>
+          </a>
 
-            {/* Desktop Navigation */}
-            <Flex gap={2} align="center" display={{ base: "none", md: "flex" }}>
-              <Button asChild variant="ghost" size="sm">
-                <a
-                  href="https://neo4j.com/blog/genai/hands-on-with-context-graphs-and-neo4j/"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  Blog Post
-                </a>
-              </Button>
-              <Button asChild variant="ghost" size="sm">
-                <a
-                  href="https://github.com/AshikAHegde/context-graph/issues"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  Issues
-                </a>
-              </Button>
-              <Button asChild variant="ghost" size="sm">
-                <a
-                  href="https://github.com/AshikAHegde/context-graph"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  GitHub
-                </a>
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setSchemaDrawerOpen(true)}
-              >
-                About & Schema
-              </Button>
-            </Flex>
+          <nav className="desktop-nav" aria-label="Main navigation">
+            <a
+              href="https://neo4j.com/blog/genai/hands-on-with-context-graphs-and-neo4j/"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <LuBookOpen aria-hidden="true" /> Field notes
+            </a>
+            <a
+              href="https://github.com/AshikAHegde/context-graph"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <LuGithub aria-hidden="true" /> GitHub
+              <LuArrowUpRight className="external-icon" aria-hidden="true" />
+            </a>
+            <button type="button" onClick={() => setSchemaDrawerOpen(true)}>
+              About & schema
+            </button>
+          </nav>
 
-            {/* Mobile Hamburger Menu */}
-            <Box display={{ base: "block", md: "none" }}>
+          <div className="topbar-actions">
+            <button
+              type="button"
+              className="theme-toggle"
+              aria-label={`Switch to ${isLightTheme ? "dark" : "light"} mode`}
+              title={`Switch to ${isLightTheme ? "dark" : "light"} mode`}
+              onClick={() => setTheme(isLightTheme ? "dark" : "light")}
+            >
+              {isLightTheme ? <LuMoon aria-hidden="true" /> : <LuSun aria-hidden="true" />}
+            </button>
+            <span
+              className={`connection-pill connection-pill--${connectionStatus}`}
+              aria-live="polite"
+            >
+              <span className="status-dot" />
+              {connectionLabel[connectionStatus]}
+            </span>
+            <div className="mobile-nav">
               <Menu.Root>
                 <Menu.Trigger asChild>
-                  <Button variant="ghost" size="sm">
+                  <Button className="mobile-menu-button" variant="ghost" size="sm" aria-label="Open menu">
                     <LuMenu />
                   </Button>
                 </Menu.Trigger>
@@ -216,16 +232,7 @@ export default function Home() {
                           target="_blank"
                           rel="noopener noreferrer"
                         >
-                          Blog Post
-                        </a>
-                      </Menu.Item>
-                      <Menu.Item value="issues" asChild>
-                        <a
-                          href="https://github.com/AshikAHegde/context-graph/issues"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
-                          Issues
+                          Field notes
                         </a>
                       </Menu.Item>
                       <Menu.Item value="github" asChild>
@@ -241,127 +248,275 @@ export default function Home() {
                         value="schema"
                         onClick={() => setSchemaDrawerOpen(true)}
                       >
-                        About & Schema
+                        About & schema
                       </Menu.Item>
                     </Menu.Content>
                   </Menu.Positioner>
                 </Portal>
               </Menu.Root>
-            </Box>
-          </Flex>
-        </Container>
-      </Box>
+            </div>
+          </div>
+        </div>
+      </header>
 
-      {/* Main Content */}
-      <Container maxW="container.2xl" py={{ base: 3, md: 6 }}>
-        <Grid
-          templateColumns={{ base: "1fr", lg: "1fr 1fr", xl: "1fr 1.5fr 1fr" }}
-          gap={{ base: 3, md: 6 }}
-          h={{ base: "calc(100vh - 60px)", md: "calc(100vh - 140px)" }}
+      <main className="main-content">
+        <section className="intro">
+          <div className="intro-copy">
+            <div className="eyebrow">
+              <LuSparkles aria-hidden="true" />
+              <span>THE CONTEXT LAYER FOR EVERY DECISION</span>
+            </div>
+            <h1>
+              Better decisions.
+              <span> Clearer context.</span>
+            </h1>
+            <p>
+              Ask questions, follow the relationships, and see exactly why a
+              decision happened.
+            </p>
+          </div>
+          <div className="intro-meta">
+            <div className="meta-item">
+              <span className="meta-icon"><LuGitBranch aria-hidden="true" /></span>
+              <span><strong>Connected thinking</strong><small>Every decision has a story</small></span>
+            </div>
+            <span className="meta-divider" />
+            <div className="meta-item">
+              <span className="meta-icon meta-icon-green"><LuShieldCheck aria-hidden="true" /></span>
+              <span><strong>Built for trust</strong><small>Reasoning you can inspect</small></span>
+            </div>
+          </div>
+        </section>
+
+        <section
+          className={`workspace${leftPanelCollapsed ? " workspace-left-collapsed" : ""}${rightPanelCollapsed ? " workspace-right-collapsed" : ""}`}
+          aria-label="Decision intelligence workspace"
         >
-          {/* Chat Panel */}
-          <GridItem overflow="hidden">
-            <Box
-              bg="bg.surface"
-              borderRadius="lg"
-              borderWidth="1px"
-              borderColor="border.default"
-              h="100%"
-              display="flex"
-              flexDirection="column"
-              overflow="hidden"
-            >
-              <Box
-                p={4}
-                borderBottomWidth="1px"
-                borderColor="border.default"
-                flexShrink={0}
+          <section
+            className={`panel chat-panel${leftPanelCollapsed ? " panel-collapsed" : ""}`}
+          >
+            {leftPanelCollapsed && (
+              <button
+                type="button"
+                className="panel-restore-button"
+                aria-label="Expand AI assistant panel"
+                aria-expanded={false}
+                onClick={() => setLeftPanelCollapsed(false)}
               >
-                <Heading size="md">AI Assistant</Heading>
-                <Text fontSize="sm" color="gray.500">
-                  Ask questions about customers, decisions, and policies
-                </Text>
-              </Box>
-              <Box flex="1" minH={0} overflow="hidden">
+                <LuChevronRight aria-hidden="true" />
+                <span>AI assistant</span>
+              </button>
+            )}
+            <div
+              id="chat-panel-content"
+              className="panel-expanded-content"
+              hidden={leftPanelCollapsed}
+            >
+              <PanelHeader
+                icon={<LuSparkles aria-hidden="true" />}
+                eyebrow="ASK & DISCOVER"
+                title="AI assistant"
+                detail="Search your decision universe"
+                accent="violet"
+                trailing={
+                  <button
+                    type="button"
+                    className="panel-collapse-button"
+                    aria-label="Minimize AI assistant panel"
+                    aria-expanded={!leftPanelCollapsed}
+                    aria-controls="chat-panel-content"
+                    title="Minimize AI assistant"
+                    onClick={() => setLeftPanelCollapsed(true)}
+                  >
+                    <LuChevronLeft aria-hidden="true" />
+                  </button>
+                }
+              />
+              <div className="panel-content">
                 <ChatInterface
                   conversationHistory={conversationHistory}
                   onConversationUpdate={setConversationHistory}
                   onDecisionSelect={handleDecisionSelect}
                   onGraphUpdate={handleGraphUpdate}
                 />
-              </Box>
-            </Box>
-          </GridItem>
+              </div>
+            </div>
+          </section>
 
-          {/* Graph Visualization - Hidden on mobile */}
-          <GridItem display={{ base: "none", lg: "block" }} overflow="hidden">
-            <Box
-              bg="bg.surface"
-              borderRadius="lg"
-              borderWidth="1px"
-              borderColor="border.default"
-              h="100%"
-              display="flex"
-              flexDirection="column"
-              overflow="hidden"
-            >
-              <Box
-                p={4}
-                borderBottomWidth="1px"
-                borderColor="border.default"
-                flexShrink={0}
-              >
-                <Heading size="md">Context Graph</Heading>
-                <Text fontSize="sm" color="gray.500">
-                  Visualize entities, decisions, and causal relationships
-                </Text>
-              </Box>
-              <Box flex="1" minH={0}>
+          <section className="panel graph-panel">
+            <PanelHeader
+              icon={<LuNetwork aria-hidden="true" />}
+              eyebrow="EXPLORE RELATIONSHIPS"
+              title="Context graph"
+              detail="Entities, decisions & causal links"
+              accent="blue"
+              trailing={
+                <div className="graph-panel-actions">
+                  <span className="graph-count">
+                    <LuActivity aria-hidden="true" />
+                    {graphData
+                      ? `${graphData.nodes.length} NODES`
+                      : connectionStatus === "database-unavailable"
+                        ? "DB OFFLINE"
+                        : connectionStatus === "backend-unavailable"
+                          ? "API OFFLINE"
+                          : "INTERACTIVE"}
+                  </span>
+                  <div className="graph-view-toggle" role="group" aria-label="Graph view">
+                    <button
+                      type="button"
+                      className={graphViewMode === "2d" ? "active" : ""}
+                      aria-pressed={graphViewMode === "2d"}
+                      onClick={() => setGraphViewMode("2d")}
+                    >
+                      <LuSquare aria-hidden="true" />
+                      2D
+                    </button>
+                    <button
+                      type="button"
+                      className={graphViewMode === "3d" ? "active" : ""}
+                      aria-pressed={graphViewMode === "3d"}
+                      onClick={() => setGraphViewMode("3d")}
+                    >
+                      <LuBox aria-hidden="true" />
+                      3D
+                    </button>
+                  </div>
+                </div>
+              }
+            />
+            <div className="panel-content graph-content">
+              {graphData && graphData.nodes.length > 0 ? (
                 <ContextGraphView
                   graphData={graphData}
                   onNodeClick={handleNodeClick}
                   onDecisionNodesChange={handleDecisionNodesChange}
                   onDecisionNodeClick={handleDecisionNodeClick}
                   selectedNodeId={selectedDecision?.id}
+                  viewMode={graphViewMode}
+                  theme={isLightTheme ? "light" : "dark"}
                 />
-              </Box>
-            </Box>
-          </GridItem>
+              ) : (
+                <div
+                  className="graph-empty-hint"
+                  aria-live="polite"
+                  aria-busy={connectionStatus === "checking"}
+                >
+                  <span className="hint-icon"><LuNetwork aria-hidden="true" /></span>
+                  <strong>{graphEmptyState[connectionStatus].title}</strong>
+                  <span>{graphEmptyState[connectionStatus].detail}</span>
+                  {connectionStatus !== "connected" && (
+                    <button
+                      type="button"
+                      className="graph-retry-button"
+                      onClick={() => void checkConnection()}
+                      disabled={checkingConnection}
+                    >
+                      {checkingConnection ? "Checking..." : "Check connection"}
+                    </button>
+                  )}
+                </div>
+              )}
+              <div className="graph-legend">
+                <span><i className="legend-dot person" />People</span>
+                <span><i className="legend-dot decision" />Decisions</span>
+                <span><i className="legend-dot account" />Accounts</span>
+                <span><i className="legend-dot policy" />Policies</span>
+              </div>
+            </div>
+          </section>
 
-          {/* Decision Trace Panel */}
-          <GridItem display={{ base: "none", xl: "block" }} overflow="hidden">
-            <Box
-              bg="bg.surface"
-              borderRadius="lg"
-              borderWidth="1px"
-              borderColor="border.default"
-              h="100%"
-              display="flex"
-              flexDirection="column"
-              overflow="hidden"
-            >
-              <Box
-                p={4}
-                borderBottomWidth="1px"
-                borderColor="border.default"
-                flexShrink={0}
+          <section
+            className={`panel trace-panel${rightPanelCollapsed ? " panel-collapsed" : ""}`}
+          >
+            {rightPanelCollapsed && (
+              <button
+                type="button"
+                className="panel-restore-button"
+                aria-label="Expand decision trace panel"
+                aria-expanded={false}
+                onClick={() => setRightPanelCollapsed(false)}
               >
-                <Heading size="md">Decision Trace</Heading>
-                <Text fontSize="sm" color="gray.500">
-                  Inspect reasoning, precedents, and causal chains
-                </Text>
-              </Box>
-              <Box flex="1" minH={0} overflow="auto">
+                <LuChevronLeft aria-hidden="true" />
+                <span>Decision trace</span>
+              </button>
+            )}
+            <div
+              id="trace-panel-content"
+              className="panel-expanded-content"
+              hidden={rightPanelCollapsed}
+            >
+              <PanelHeader
+                icon={<LuGitBranch aria-hidden="true" />}
+                eyebrow="FOLLOW THE WHY"
+                title="Decision trace"
+                detail="Reasoning, precedents & impact"
+                accent="green"
+                trailing={
+                  <div className="panel-header-actions">
+                    <span className="trace-badge">
+                      <LuShieldCheck aria-hidden="true" /> AUDITABLE
+                    </span>
+                    <button
+                      type="button"
+                      className="panel-collapse-button"
+                      aria-label="Minimize decision trace panel"
+                      aria-expanded={!rightPanelCollapsed}
+                      aria-controls="trace-panel-content"
+                      title="Minimize decision trace"
+                      onClick={() => setRightPanelCollapsed(true)}
+                    >
+                      <LuChevronRight aria-hidden="true" />
+                    </button>
+                  </div>
+                }
+              />
+              <div className="panel-content trace-content">
                 <DecisionTracePanel
                   decision={selectedDecision}
                   onDecisionSelect={handleDecisionSelect}
                   graphDecisions={graphDecisions}
                 />
-              </Box>
-            </Box>
-          </GridItem>
-        </Grid>
-      </Container>
+              </div>
+            </div>
+          </section>
+        </section>
+
+        <footer className="workspace-footer">
+          <span><LuDatabase aria-hidden="true" /> Powered by Neo4j graph intelligence</span>
+          <button type="button" onClick={() => setSchemaDrawerOpen(true)}>
+            Explore the schema <LuArrowUpRight aria-hidden="true" />
+          </button>
+        </footer>
+      </main>
     </Box>
+  );
+}
+
+function PanelHeader({
+  icon,
+  eyebrow,
+  title,
+  detail,
+  accent,
+  trailing,
+}: {
+  icon: React.ReactNode;
+  eyebrow: string;
+  title: string;
+  detail: string;
+  accent: "violet" | "blue" | "green";
+  trailing?: React.ReactNode;
+}) {
+  return (
+    <div className="panel-header">
+      <span className={`panel-icon ${accent}`}>{icon}</span>
+      <div className="panel-heading">
+        <span className="panel-eyebrow">{eyebrow}</span>
+        <h2>{title}</h2>
+        <p>{detail}</p>
+      </div>
+      {trailing && <div className="panel-trailing">{trailing}</div>}
+    </div>
   );
 }

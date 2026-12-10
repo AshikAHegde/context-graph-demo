@@ -35,6 +35,15 @@ const config = defineConfig({
     },
     semanticTokens: {
       colors: {
+        'fg.default': {
+          value: { _light: '{colors.gray.900}', _dark: '{colors.gray.50}' },
+        },
+        'fg.muted': {
+          value: { _light: '{colors.gray.700}', _dark: '{colors.gray.300}' },
+        },
+        'fg.subtle': {
+          value: { _light: '{colors.gray.600}', _dark: '{colors.gray.400}' },
+        },
         'bg.canvas': {
           value: { _light: '{colors.gray.50}', _dark: '{colors.gray.900}' },
         },

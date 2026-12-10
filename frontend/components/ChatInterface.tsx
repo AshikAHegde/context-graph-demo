@@ -322,12 +322,12 @@ export function ChatInterface({
       onConversationUpdate([...messages, userMessage, finalMessage]);
     } catch (error) {
       console.error("Failed to send message:", error);
+      const errorMessage = error instanceof Error ? error.message : String(error);
       setMessages((prev) => {
         const updated = [...prev];
         updated[assistantMessageIndex] = {
           role: "assistant",
-          content:
-            "Sorry, I encountered an error processing your request. Please try again.",
+          content: `Sorry, I couldn't process that request. ${errorMessage}`,
         };
         return updated;
       });
@@ -358,6 +358,7 @@ export function ChatInterface({
           {/* Welcome message */}
           {messages.length === 0 && (
             <Box
+              className="chat-welcome"
               bg="brand.50"
               _dark={{ bg: "brand.900", borderColor: "brand.700" }}
               p={4}
@@ -370,13 +371,12 @@ export function ChatInterface({
               </Text>
               <Text
                 fontSize="sm"
-                color="gray.600"
-                _dark={{ color: "gray.400" }}
+                color="fg.muted"
               >
                 I can help you search for customers, analyze decisions, find
                 similar precedents, and trace causal relationships. Try asking:
               </Text>
-              <VStack align="start" mt={3} gap={1}>
+              <VStack className="chat-suggestions" align="start" mt={3} gap={1}>
                 <SuggestionChip
                   text="Should we approve a credit limit increase for Jessica Norris? She's requesting a $25,000 limit increase."
                   onClick={() =>
@@ -433,7 +433,7 @@ export function ChatInterface({
             messages[messages.length - 1].role === "user" && (
               <Flex align="center" gap={2} p={3}>
                 <Spinner size="sm" color="brand.500" />
-                <Text fontSize="sm" color="gray.500">
+                <Text fontSize="sm" color="fg.muted">
                   Thinking...
                 </Text>
               </Flex>
@@ -445,6 +445,7 @@ export function ChatInterface({
 
       {/* Input Area */}
       <Box
+        className="chat-composer"
         p={{ base: 3, md: 4 }}
         borderTopWidth="1px"
         borderColor="border.default"
@@ -514,7 +515,7 @@ function ToolCallDisplay({
       </HStack>
 
       <Box mb={2}>
-        <Text fontSize="xs" color="gray.300" fontWeight="semibold" mb={1}>
+        <Text fontSize="xs" color="fg.muted" fontWeight="semibold" mb={1}>
           Arguments:
         </Text>
         <Code
@@ -523,10 +524,10 @@ function ToolCallDisplay({
           p={2.5}
           borderRadius="md"
           fontSize="xs"
-          bg="blackAlpha.700"
-          color="gray.100"
+          bg="bg.canvas"
+          color="fg.default"
           borderWidth="1px"
-          borderColor="whiteAlpha.200"
+          borderColor="border.default"
           maxH="200px"
           overflowY="auto"
           fontFamily="mono"
@@ -537,7 +538,7 @@ function ToolCallDisplay({
 
       {toolCall.output !== undefined && (
         <Box>
-          <Text fontSize="xs" color="gray.300" fontWeight="semibold" mb={1}>
+          <Text fontSize="xs" color="fg.muted" fontWeight="semibold" mb={1}>
             Output:
           </Text>
           <Code
@@ -546,10 +547,10 @@ function ToolCallDisplay({
             p={2.5}
             borderRadius="md"
             fontSize="xs"
-            bg="blackAlpha.700"
-            color="gray.100"
+            bg="bg.canvas"
+            color="fg.default"
             borderWidth="1px"
-            borderColor="whiteAlpha.200"
+            borderColor="border.default"
             maxH="300px"
             overflowY="auto"
             fontFamily="mono"
@@ -569,7 +570,7 @@ function AgentContextDisclosure({
   agentContext: AgentContext;
 }) {
   return (
-    <Box mb={3} pb={3} borderBottom="1px solid" borderColor="whiteAlpha.200">
+    <Box mb={3} pb={3} borderBottom="1px solid" borderColor="border.default">
       <Accordion.Root collapsible defaultValue={[]}>
         <Accordion.Item value="agent-context" border="none">
           <Accordion.ItemTrigger px={0} py={2} _hover={{ bg: "transparent" }}>
@@ -578,19 +579,19 @@ function AgentContextDisclosure({
                 <Badge colorPalette="teal" variant="subtle" fontSize="xs">
                   Agent Context
                 </Badge>
-                <Text fontSize="xs" color="gray.300">
+                <Text fontSize="xs" color="fg.muted">
                   View system prompt and configuration
                 </Text>
               </HStack>
             </Box>
-            <Accordion.ItemIndicator color="gray.400" />
+            <Accordion.ItemIndicator color="fg.subtle" />
           </Accordion.ItemTrigger>
           <Accordion.ItemContent>
             <Accordion.ItemBody px={0} pb={2}>
               <VStack align="stretch" gap={3}>
                 <Box
                   p={3}
-                  bg="teal.950/40"
+                  bg="bg.canvas"
                   borderRadius="md"
                   border="1px solid"
                   borderColor="teal.800/60"
@@ -600,7 +601,7 @@ function AgentContextDisclosure({
                     <Box>
                       <Text
                         fontSize="xs"
-                        color="gray.300"
+                        color="fg.muted"
                         fontWeight="semibold"
                         mb={1}
                       >
@@ -615,7 +616,7 @@ function AgentContextDisclosure({
                     <Box>
                       <Text
                         fontSize="xs"
-                        color="gray.300"
+                        color="fg.muted"
                         fontWeight="semibold"
                         mb={1}
                       >
@@ -630,7 +631,7 @@ function AgentContextDisclosure({
                     <Box>
                       <Text
                         fontSize="xs"
-                        color="gray.300"
+                        color="fg.muted"
                         fontWeight="semibold"
                         mb={1}
                       >
@@ -649,7 +650,7 @@ function AgentContextDisclosure({
                     <Box>
                       <Text
                         fontSize="xs"
-                        color="gray.300"
+                        color="fg.muted"
                         fontWeight="semibold"
                         mb={1}
                       >
@@ -661,10 +662,10 @@ function AgentContextDisclosure({
                         p={2.5}
                         borderRadius="md"
                         fontSize="xs"
-                        bg="blackAlpha.700"
-                        color="gray.100"
+                        bg="bg.canvas"
+                        color="fg.default"
                         borderWidth="1px"
-                        borderColor="whiteAlpha.200"
+                        borderColor="border.default"
                         maxH="300px"
                         overflowY="auto"
                         fontFamily="mono"
@@ -688,7 +689,7 @@ function ToolCallsDisclosure({ toolCalls }: { toolCalls: ToolCall[] }) {
   if (!toolCalls || toolCalls.length === 0) return null;
 
   return (
-    <Box mb={3} pb={3} borderBottom="1px solid" borderColor="whiteAlpha.200">
+    <Box mb={3} pb={3} borderBottom="1px solid" borderColor="border.default">
       <Accordion.Root collapsible defaultValue={[]}>
         <Accordion.Item value="tool-calls" border="none">
           <Accordion.ItemTrigger px={0} py={2} _hover={{ bg: "transparent" }}>
@@ -697,12 +698,12 @@ function ToolCallsDisclosure({ toolCalls }: { toolCalls: ToolCall[] }) {
                 <Badge colorPalette="purple" variant="subtle" fontSize="xs">
                   Tool Calls ({toolCalls.length})
                 </Badge>
-                <Text fontSize="xs" color="gray.300">
+                <Text fontSize="xs" color="fg.muted">
                   View tool parameters and results
                 </Text>
               </HStack>
             </Box>
-            <Accordion.ItemIndicator color="gray.400" />
+            <Accordion.ItemIndicator color="fg.subtle" />
           </Accordion.ItemTrigger>
           <Accordion.ItemContent>
             <Accordion.ItemBody px={0} pb={2}>
@@ -711,7 +712,7 @@ function ToolCallsDisclosure({ toolCalls }: { toolCalls: ToolCall[] }) {
                   <Box
                     key={index}
                     p={3}
-                    bg="purple.950/40"
+                    bg="bg.canvas"
                     borderRadius="md"
                     border="1px solid"
                     borderColor="purple.800/60"
@@ -745,7 +746,7 @@ function ChatMessageBubble({
   return (
     <Box
       alignSelf={isUser ? "flex-end" : "flex-start"}
-      maxW="85%"
+      maxW={isUser ? "88%" : "100%"}
       w={
         message.graphData ||
         (!isUser && (message.agentContext || message.toolCalls?.length))
@@ -784,36 +785,41 @@ function ChatMessageBubble({
               {message.content}
             </Text>
           ) : (
-            <Box flex={1} fontSize="sm" className="markdown-content">
+            <Box
+              flex={1}
+              fontSize="sm"
+              className="markdown-content"
+              color="fg.default"
+            >
               <ReactMarkdown
                 components={{
                   p: ({ children }) => (
-                    <Text mb={2} _last={{ mb: 0 }}>
+                    <Text mb={2} color="fg.default" _last={{ mb: 0 }}>
                       {children}
                     </Text>
                   ),
                   strong: ({ children }) => (
-                    <Text as="strong" fontWeight="bold">
+                    <Text as="strong" fontWeight="bold" color="fg.default">
                       {children}
                     </Text>
                   ),
                   em: ({ children }) => (
-                    <Text as="em" fontStyle="italic">
+                    <Text as="em" fontStyle="italic" color="fg.default">
                       {children}
                     </Text>
                   ),
                   ul: ({ children }) => (
-                    <Box as="ul" pl={4} mb={2}>
+                    <Box as="ul" pl={4} mb={2} color="fg.default">
                       {children}
                     </Box>
                   ),
                   ol: ({ children }) => (
-                    <Box as="ol" pl={4} mb={2}>
+                    <Box as="ol" pl={4} mb={2} color="fg.default">
                       {children}
                     </Box>
                   ),
                   li: ({ children }) => (
-                    <Box as="li" mb={1}>
+                    <Box as="li" mb={1} color="fg.default">
                       {children}
                     </Box>
                   ),
@@ -838,27 +844,45 @@ function ChatMessageBubble({
                     );
                   },
                   h1: ({ children }) => (
-                    <Text fontSize="lg" fontWeight="bold" mb={2} mt={3}>
+                    <Text
+                      fontSize="lg"
+                      fontWeight="bold"
+                      mb={2}
+                      mt={3}
+                      color="fg.default"
+                    >
                       {children}
                     </Text>
                   ),
                   h2: ({ children }) => (
-                    <Text fontSize="md" fontWeight="bold" mb={2} mt={3}>
+                    <Text
+                      fontSize="md"
+                      fontWeight="bold"
+                      mb={2}
+                      mt={3}
+                      color="fg.default"
+                    >
                       {children}
                     </Text>
                   ),
                   h3: ({ children }) => (
-                    <Text fontSize="sm" fontWeight="bold" mb={1} mt={2}>
+                    <Text
+                      fontSize="sm"
+                      fontWeight="bold"
+                      mb={1}
+                      mt={2}
+                      color="fg.default"
+                    >
                       {children}
                     </Text>
                   ),
                   blockquote: ({ children }) => (
                     <Box
                       borderLeftWidth={3}
-                      borderLeftColor="gray.300"
+                      borderLeftColor="border.default"
                       pl={3}
                       my={2}
-                      color="gray.600"
+                      color="fg.muted"
                     >
                       {children}
                     </Box>
@@ -881,7 +905,7 @@ function ChatMessageBubble({
             height="250px"
             onNodeClick={onNodeClick}
           />
-          <Text fontSize="xs" color="gray.500" mt={1}>
+          <Text fontSize="xs" color="fg.muted" mt={1}>
             {message.graphData.nodes.length} nodes,{" "}
             {message.graphData.relationships.length} relationships
           </Text>

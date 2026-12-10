@@ -103,7 +103,7 @@ export function DecisionTracePanel({
       <Box p={4}>
         <VStack gap={4} align="stretch">
           <Heading size="sm">{listTitle}</Heading>
-          <Text fontSize="sm" color="gray.500">
+          <Text fontSize="sm" color="fg.muted">
             {listDescription}
           </Text>
 
@@ -125,7 +125,7 @@ export function DecisionTracePanel({
               ))}
             </VStack>
           ) : (
-            <Text color="gray.500" textAlign="center" py={4}>
+            <Text color="fg.muted" textAlign="center" py={4}>
               No decisions in graph yet.
             </Text>
           )}
@@ -171,12 +171,12 @@ export function DecisionTracePanel({
               {decision.status}
             </Badge>
           </HStack>
-          <Text fontSize="sm" color="gray.500">
+          <Text fontSize="sm" color="fg.muted">
             {decision.timestamp
               ? new Date(decision.timestamp).toLocaleString()
               : "Unknown date"}
           </Text>
-          <Text fontSize="xs" color="gray.400" mt={1}>
+          <Text fontSize="xs" color="fg.subtle" mt={1}>
             ID: {decision.id.slice(0, 8)}...
           </Text>
         </Box>
@@ -202,7 +202,7 @@ export function DecisionTracePanel({
         {/* Confidence */}
         <HStack gap={4}>
           <Box>
-            <Text fontSize="xs" color="gray.500" mb={1}>
+            <Text fontSize="xs" color="fg.muted" mb={1}>
               Confidence Score
             </Text>
             <Text fontWeight="medium">
@@ -246,7 +246,7 @@ export function DecisionTracePanel({
               {/* Causes */}
               {causalChain.causes && causalChain.causes.length > 0 && (
                 <Box>
-                  <Text fontSize="xs" color="gray.500" mb={1}>
+                  <Text fontSize="xs" color="fg.muted" mb={1}>
                     Caused by ({causalChain.causes.length})
                   </Text>
                   {causalChain.causes.map((cause) => (
@@ -263,7 +263,7 @@ export function DecisionTracePanel({
               {/* Effects */}
               {causalChain.effects && causalChain.effects.length > 0 && (
                 <Box>
-                  <Text fontSize="xs" color="gray.500" mb={1}>
+                  <Text fontSize="xs" color="fg.muted" mb={1}>
                     Led to ({causalChain.effects.length})
                   </Text>
                   {causalChain.effects.map((effect) => (
@@ -279,13 +279,13 @@ export function DecisionTracePanel({
 
               {(!causalChain.causes || causalChain.causes.length === 0) &&
                 (!causalChain.effects || causalChain.effects.length === 0) && (
-                  <Text fontSize="sm" color="gray.500">
+                  <Text fontSize="sm" color="fg.muted">
                     No causal relationships found.
                   </Text>
                 )}
             </VStack>
           ) : (
-            <Text fontSize="sm" color="gray.500">
+            <Text fontSize="sm" color="fg.muted">
               No causal chain data.
             </Text>
           )}
@@ -313,7 +313,7 @@ export function DecisionTracePanel({
               ))}
             </VStack>
           ) : (
-            <Text fontSize="sm" color="gray.500">
+            <Text fontSize="sm" color="fg.muted">
               No similar decisions found.
             </Text>
           )}
@@ -336,16 +336,16 @@ function RecentDecisionCard({
 
   return (
     <Box
-      bg="blackAlpha.400"
+      bg="bg.subtle"
       p={3}
       borderRadius="md"
       cursor="pointer"
-      _hover={{ bg: "whiteAlpha.100", borderColor: "whiteAlpha.300" }}
+      _hover={{ bg: "bg.emphasized", borderColor: "border.default" }}
       onClick={onClick}
       borderLeftWidth="3px"
       borderLeftColor={`${typeColor}.400`}
       borderWidth="1px"
-      borderColor="whiteAlpha.150"
+      borderColor="border.default"
       transition="all 0.15s ease"
     >
       <HStack justify="space-between" mb={1.5} flexWrap="wrap" gap={1}>
@@ -358,7 +358,7 @@ function RecentDecisionCard({
           </Badge>
         </HStack>
         {(decision.confidence ?? decision.confidence_score) && (
-          <Text fontSize="xs" color="gray.300" fontWeight="medium">
+          <Text fontSize="xs" color="fg.muted" fontWeight="medium">
             {(
               (decision.confidence ?? decision.confidence_score ?? 0) * 100
             ).toFixed(0)}
@@ -366,12 +366,12 @@ function RecentDecisionCard({
           </Text>
         )}
       </HStack>
-      <Text fontSize="xs" color="gray.200" lineHeight="1.5" lineClamp={2} my={1}>
+      <Text fontSize="xs" color="fg.default" lineHeight="1.5" lineClamp={2} my={1}>
         {decision.reasoning?.slice(0, 140) || "No reasoning"}
         {decision.reasoning && decision.reasoning.length > 140 ? "..." : ""}
       </Text>
       <HStack justify="space-between" mt={2}>
-        <Text fontSize="xs" color="gray.400">
+        <Text fontSize="xs" color="fg.subtle">
           {decision.timestamp
             ? new Date(decision.timestamp).toLocaleDateString()
             : ""}
@@ -402,14 +402,14 @@ function DecisionCard({
 
   return (
     <Box
-      bg="blackAlpha.400"
+      bg="bg.subtle"
       p={2.5}
       borderRadius="md"
       cursor="pointer"
-      _hover={{ bg: "whiteAlpha.100" }}
+      _hover={{ bg: "bg.emphasized" }}
       onClick={onClick}
       borderWidth="1px"
-      borderColor="whiteAlpha.150"
+      borderColor="border.default"
       mb={1}
     >
       <HStack gap={2}>
@@ -419,7 +419,7 @@ function DecisionCard({
         <Badge size="sm" colorPalette={typeColor}>
           {decision.decision_type.replace(/_/g, " ")}
         </Badge>
-        <Text fontSize="xs" color="gray.300" flex={1} truncate>
+        <Text fontSize="xs" color="fg.muted" flex={1} truncate>
           {decision.category}
         </Text>
       </HStack>
@@ -440,14 +440,14 @@ function SimilarDecisionCard({
 
   return (
     <Box
-      bg="blackAlpha.400"
+      bg="bg.subtle"
       p={3}
       borderRadius="md"
       cursor="pointer"
-      _hover={{ bg: "whiteAlpha.100" }}
+      _hover={{ bg: "bg.emphasized" }}
       onClick={onClick}
       borderWidth="1px"
-      borderColor="whiteAlpha.150"
+      borderColor="border.default"
     >
       <HStack justify="space-between" mb={1}>
         <Badge size="sm" colorPalette={typeColor}>
@@ -457,15 +457,20 @@ function SimilarDecisionCard({
           <Badge size="sm" variant="outline">
             {similarity_type}
           </Badge>
-          <Text fontSize="xs" fontWeight="bold" color="brand.400">
+          <Text
+            fontSize="xs"
+            fontWeight="bold"
+            color="brand.600"
+            _dark={{ color: "brand.300" }}
+          >
             {(similarity_score * 100).toFixed(0)}%
           </Text>
         </HStack>
       </HStack>
-      <Text fontSize="xs" color="gray.200" lineHeight="1.5" lineClamp={2} my={1}>
+      <Text fontSize="xs" color="fg.default" lineHeight="1.5" lineClamp={2} my={1}>
         {decision.reasoning?.slice(0, 150) || "No reasoning"}...
       </Text>
-      <Text fontSize="xs" color="gray.400" mt={1}>
+      <Text fontSize="xs" color="fg.subtle" mt={1}>
         {(decision.timestamp ?? decision.decision_timestamp)
           ? new Date(
               decision.timestamp ?? decision.decision_timestamp ?? "",

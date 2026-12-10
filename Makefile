@@ -60,7 +60,7 @@ dev:
 
 dev-backend:
 	@echo "Starting backend on http://localhost:8000..."
-	cd backend && source .venv/bin/activate && \
+	cd backend && . .venv/bin/activate && \
 		export $$(grep -v '^#' ../.env | xargs) && \
 		uvicorn app.main:app --reload --port 8000
 
@@ -74,13 +74,13 @@ dev-frontend:
 
 generate-data:
 	@echo "Generating sample data in Neo4j..."
-	cd backend && source .venv/bin/activate && \
+	cd backend && . .venv/bin/activate && \
 		export $$(grep -v '^#' ../.env | xargs) && \
 		python scripts/generate_sample_data.py
 
 clean-data:
 	@echo "Clearing all data from Neo4j..."
-	cd backend && source .venv/bin/activate && \
+	cd backend && . .venv/bin/activate && \
 		export $$(grep -v '^#' ../.env | xargs) && \
 		python -c "from app.context_graph_client import context_graph_client; \
 			context_graph_client.driver.session().run('MATCH (n) DETACH DELETE n'); \
@@ -108,14 +108,14 @@ docker-logs:
 # =============================================================================
 
 test:
-	cd backend && source .venv/bin/activate && pytest
+	cd backend && . .venv/bin/activate && pytest
 
 lint:
-	cd backend && source .venv/bin/activate && ruff check .
+	cd backend && . .venv/bin/activate && ruff check .
 	cd frontend && npm run lint
 
 format:
-	cd backend && source .venv/bin/activate && ruff format .
+	cd backend && . .venv/bin/activate && ruff format .
 	cd frontend && npm run lint -- --fix
 
 # =============================================================================

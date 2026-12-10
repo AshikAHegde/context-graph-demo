@@ -1,6 +1,9 @@
 import axios from "axios";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+// Leave this empty by default so browser requests stay on the frontend origin.
+// next.config.js proxies API and health requests to the local backend during
+// development, which also makes a single public frontend tunnel work.
+const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "";
 
 const api = axios.create({
   baseURL: API_BASE_URL,
@@ -92,6 +95,16 @@ export interface CausalChain {
 
 // API Functions
 
+export interface BackendHealth {
+  status: string;
+  neo4j_connected: boolean;
+}
+
+export async function getBackendHealth(): Promise<BackendHealth> {
+  const response = await api.get<BackendHealth>("/health");
+  return response.data;
+}
+
 // Chat
 export async function sendChatMessage(
   message: string,
@@ -175,7 +188,15 @@ export async function* streamChatMessage(
   });
 
   if (!response.ok) {
-    throw new Error(`HTTP error! status: ${response.status}`);
+    const body = await response.text();
+    let detail = body;
+    try {
+      const parsed = JSON.parse(body);
+      detail = parsed.detail || parsed.error || body;
+    } catch {
+      // Keep the response body as the diagnostic when it is not JSON.
+    }
+    throw new Error(`Chat request failed (${response.status}): ${detail || response.statusText}`);
   }
 
   const reader = response.body?.getReader();

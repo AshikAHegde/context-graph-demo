@@ -1,6 +1,8 @@
 # Ashik Hegde Context Graph & Indian Semantic Dataset (`mydata.md`)
 
-This document details the semantic Indian banking and fintech dataset created for **Ashik Hegde** in Neo4j, explaining the graph architecture, decision traces, causal chains, and the **real showcaseable questions** you can ask the Context Graph AI platform to experience its capabilities.
+This document describes a generated demo graph centered on an **Ashik Hegde** entity, including its graph architecture, decision traces, causal chains, and example questions for the Context Graph AI platform.
+
+The records described here are generated demo/test data, not verified financial or identity records. Review them before using outside a local demo database.
 
 ---
 
@@ -77,7 +79,7 @@ graph TD
 * **`pol-upi-velocity-001`**: *NPCI & RBI High-Velocity Instant Payment (UPI) Monitoring Framework* (Device hardware binding, MCC validation).
 
 ### F. Decision Traces (`Decision`) — The "Event Clock"
-Each decision contains **full rationale text**, risk factors, confidence scores, and **768-dimensional Gemini vector embeddings** (`gemini-embedding-001`):
+Each decision contains **full rationale text**, risk factors, and confidence scores. Gemini embeddings are used by default; local placeholder vectors can be used when reseeding offline:
 
 1. **`DEC-ASHIK-2024-001` (Compliance Approval)**: Approved $12,500 inward forex software export wire under RBI FEMA guidelines after validating Purpose Code P0802 and clear OFAC screening. (Officer: *Priya Sharma*).
 2. **`DEC-ASHIK-2024-002` (Credit Approval)**: Approved ₹15,00,000 unsecured prime credit limit & Visa Infinite card citing 795 CIBIL score, 14.2% DTI, and verified recurring foreign revenue from `DEC-ASHIK-2024-001`. (Officer: *Vikram Malhotra*).
@@ -207,8 +209,8 @@ The script is located at [`backend/scripts/seed_ashik_data.py`](file:///media/as
 
 To re-seed or update at any time:
 ```bash
-# From workspace root
-backend/.venv/bin/python backend/scripts/seed_ashik_data.py
+# From workspace root. This offline mode does not send record text to Gemini.
+ASHIK_SEED_OFFLINE_EMBEDDINGS=1 backend/.venv/bin/python backend/scripts/seed_ashik_data.py
 ```
-It runs idempotently (cleans up any previous Ashik Hegde records before creating fresh, consistent nodes with updated Gemini vector embeddings).
+This recreates the demo graph with deterministic local placeholder vectors. They support graph rendering but not meaningful semantic similarity search. The script removes matching Ashik demo records before reseeding, so review its cleanup query before using it against a shared database.
 
