@@ -12,11 +12,9 @@ import json
 import re
 from typing import Any, Optional
 
-from google.genai import types
-
 from .config import config
 from .context_graph_client import context_graph_client
-from .gemini_pool import gemini_pool
+from .llm_fallback import llm_client
 
 SEVERE_RISK_FACTORS = {
     "sanctions_hit",
@@ -754,12 +752,8 @@ def _generate_what_if_ai_narrative(
             "Write 2-3 crisp sentences explaining in plain language why the simulated verdict stayed the same or flipped, "
             "referencing exact numbers."
         )
-        resp = gemini_pool.generate_content(
-            model=config.gemini.chat_model,
-            contents=[prompt],
-            config=types.GenerateContentConfig(temperature=0.2),
-        )
-        return resp.text.strip() if resp and resp.text else None
+        text, _ = llm_client.generate_text(prompt, temperature=0.2)
+        return text or None
     except Exception:
         return None
 
@@ -1496,14 +1490,9 @@ def explain_policy_backtest(
                 "Give a concise 3-sentence executive tradeoff assessment (approval velocity vs. fraud/credit risk exposure)."
             )
 
-        resp = gemini_pool.generate_content(
-            model=config.gemini.chat_model,
-            contents=[prompt],
-            config=types.GenerateContentConfig(temperature=0.2),
-        )
-        text = resp.text.strip() if resp and resp.text else ""
+        text, provider = llm_client.generate_text(prompt, temperature=0.2)
         if text:
-            return {"explanation": text, "source": "gemini"}
+            return {"explanation": text, "source": provider}
     except Exception:
         pass
 

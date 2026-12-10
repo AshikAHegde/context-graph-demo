@@ -28,6 +28,8 @@ from sse_starlette.sse import EventSourceResponse
 from .agent import ContextGraphAgent, get_graph_data_for_entity
 from .audit_pdf import build_audit_dossier_data, render_audit_pdf
 from .config import config
+from .gemini_pool import gemini_pool
+from .llm_fallback import grok_pool
 
 
 def _json_default(obj):
@@ -94,6 +96,7 @@ async def lifespan(app: FastAPI):
     context_graph_client.close()
     gds_client.close()
     vector_client.close()
+    grok_pool.close()
 
 
 app = FastAPI(
@@ -132,6 +135,14 @@ async def health_check():
     return {
         "status": "healthy" if neo4j_connected else "degraded",
         "neo4j_connected": neo4j_connected,
+        "llm_providers": {
+            "primary": "gemini",
+            "gemini_configured": gemini_pool.count > 0,
+            "gemini_model": config.gemini.chat_model,
+            "fallback": config.grok.provider_name,
+            "fallback_configured": config.grok.enabled and grok_pool.count > 0,
+            "fallback_model": config.grok.chat_model,
+        },
     }
 
 

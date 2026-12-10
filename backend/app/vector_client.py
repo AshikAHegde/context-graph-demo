@@ -4,6 +4,7 @@ Handles semantic similarity using text embeddings and hybrid search.
 Uses Google Gemini text-embedding-004 for generating embeddings.
 """
 
+import logging
 from typing import Optional
 
 from google import genai
@@ -13,6 +14,8 @@ from neo4j import GraphDatabase
 from .config import config
 from .context_graph_client import convert_neo4j_value
 from .gemini_pool import gemini_pool
+
+logger = logging.getLogger(__name__)
 
 
 NEGATIVE_OUTCOMES = {
@@ -163,14 +166,82 @@ class VectorClient:
     # SEMANTIC SEARCH
     # ============================================
 
+    def _keyword_fallback_decisions(
+        self,
+        query: str,
+        category: Optional[str] = None,
+        limit: int = 10,
+    ) -> list[dict]:
+        """Fallback Cypher keyword search when Gemini embeddings are unavailable."""
+        tokens = [t.strip(".,!?;:\"'()").lower() for t in query.split() if len(t.strip(".,!?;:\"'()")) > 2]
+        category_filter = "AND d.category = $category" if category else ""
+        fetch_limit = max(limit * 4, 25)
+
+        with self.driver.session(database=self.database) as session:
+            result = session.run(
+                f"""
+                MATCH (d:Decision)
+                WHERE true {category_filter}
+                WITH d,
+                     toLower(
+                         coalesce(d.reasoning, '') + ' ' +
+                         coalesce(d.reasoning_summary, '') + ' ' +
+                         coalesce(d.decision_type, '') + ' ' +
+                         coalesce(d.category, '')
+                     ) AS haystack
+                WITH d,
+                     size([t IN $tokens WHERE haystack CONTAINS t]) AS matched_terms
+                WHERE size($tokens) = 0 OR matched_terms > 0
+                WITH d,
+                     CASE
+                         WHEN size($tokens) = 0 THEN 0.5
+                         ELSE toFloat(matched_terms) / toFloat(size($tokens))
+                     END AS fallback_score
+                RETURN d.id AS id,
+                       d.decision_type AS decision_type,
+                       d.category AS category,
+                       d.status AS status,
+                       d.reasoning AS reasoning,
+                       d.reasoning_summary AS reasoning_summary,
+                       d.decision_timestamp AS decision_timestamp,
+                       d.confidence_score AS confidence_score,
+                       d.risk_factors AS risk_factors,
+                       d.ai_recommendation AS ai_recommendation,
+                       d.human_decision AS human_decision,
+                       d.is_human_override AS is_human_override,
+                       d.reviewed_by AS reviewed_by,
+                       d.reviewer_role AS reviewer_role,
+                       d.review_rationale AS review_rationale,
+                       d.reviewed_at AS reviewed_at,
+                       d.review_status AS review_status,
+                       d.real_outcome AS real_outcome,
+                       d.outcome_status AS outcome_status,
+                       d.outcome_notes AS outcome_notes,
+                       d.outcome_recorded_at AS outcome_recorded_at,
+                       fallback_score AS semantic_similarity,
+                       fallback_score AS combined_score,
+                       null AS structural_similarity
+                ORDER BY fallback_score DESC, d.decision_timestamp DESC
+                LIMIT $fetch_limit
+                """,
+                {"tokens": tokens[:12], "category": category, "fetch_limit": fetch_limit},
+            )
+            enriched = [_enrich_precedent_record(dict(record)) for record in result]
+            enriched.sort(key=lambda r: r.get("combined_score", 0.0), reverse=True)
+            return enriched[:limit]
+
     def search_decisions_semantic(
         self,
         query: str,
         limit: int = 10,
         category: Optional[str] = None,
     ) -> list[dict]:
-        """Search decisions by semantic similarity to query."""
-        query_embedding = self.generate_embedding(query)
+        """Search decisions by semantic similarity to query (with keyword fallback)."""
+        try:
+            query_embedding = self.generate_embedding(query)
+        except Exception as exc:
+            logger.warning(f"Gemini embedding failed in search_decisions_semantic ({exc}); using Cypher keyword fallback.")
+            return self._keyword_fallback_decisions(query=query, category=category, limit=limit)
 
         category_filter = "AND d.category = $category" if category else ""
         fetch_limit = max(limit * 4, 25)
@@ -259,9 +330,14 @@ class VectorClient:
     ) -> list[dict]:
         """
         Find precedent decisions using semantic similarity enriched with
-        human overrides and verified real-world outcomes.
+        human overrides and verified real-world outcomes (falls back to keyword search
+        if Gemini embeddings fail).
         """
-        query_embedding = self.generate_embedding(scenario)
+        try:
+            query_embedding = self.generate_embedding(scenario)
+        except Exception as exc:
+            logger.warning(f"Gemini embedding failed in find_precedents_hybrid ({exc}); using Cypher keyword fallback.")
+            return self._keyword_fallback_decisions(query=scenario, category=category, limit=limit)
 
         category_filter = "AND d.category = $category" if category else ""
         fetch_limit = max(limit * 4, 25)

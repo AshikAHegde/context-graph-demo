@@ -1,6 +1,6 @@
 """
-Google Gemini Agent integration with Context Graph tools.
-Provides function-calling tools for querying and updating the context graph.
+AI Agent integration with Context Graph tools.
+Uses Google Gemini as primary LLM with automatic fallback to xAI Grok.
 """
 
 import asyncio
@@ -8,12 +8,12 @@ import json
 import re
 from typing import Any
 
-from google import genai
 from google.genai import types
 
 from .config import config
 from .context_graph_client import context_graph_client
 from .gds_client import gds_client
+from .llm_fallback import grok_pool, llm_client
 from .vector_client import vector_client
 
 
@@ -942,11 +942,14 @@ def get_agent_context() -> dict[str, Any]:
     return {
         "system_prompt": CONTEXT_GRAPH_SYSTEM_PROMPT,
         "model": config.gemini.chat_model,
+        "fallback_provider": config.grok.provider_name,
+        "fallback_model": (
+            config.grok.chat_model
+            if (config.grok.enabled and grok_pool.count > 0)
+            else None
+        ),
         "available_tools": AVAILABLE_TOOLS,
     }
-
-
-from .gemini_pool import gemini_pool
 
 
 # ============================================
@@ -955,11 +958,10 @@ from .gemini_pool import gemini_pool
 
 
 class ContextGraphAgent:
-    """Wrapper for managing Gemini Agent sessions with function calling."""
+    """Wrapper for managing Context Graph Agent sessions with Gemini -> Grok fallback."""
 
     def __init__(self):
         self.model = config.gemini.chat_model
-        self.tools = types.Tool(function_declarations=TOOL_DECLARATIONS)
 
     async def __aenter__(self):
         return self
@@ -970,141 +972,92 @@ class ContextGraphAgent:
     async def query(
         self, message: str, conversation_history: list[dict[str, str]] | None = None
     ) -> dict[str, Any]:
-        """Send a query to the agent and get the response with automatic key failover."""
+        """Send a query to the agent and get the response with automatic provider fallback."""
+        text_parts: list[str] = []
+        tool_calls: list[dict[str, Any]] = []
+        decisions_made: list[str] = []
 
-        # Build contents from conversation history
-        contents = []
-        if conversation_history:
-            for msg in conversation_history[-6:]:
-                role = "user" if msg["role"] == "user" else "model"
-                contents.append(types.Content(role=role, parts=[types.Part.from_text(text=msg["content"])]))
+        async for event in self.query_stream(message, conversation_history):
+            event_type = event.get("type")
+            if event_type == "text" and event.get("content"):
+                text_parts.append(event["content"])
+            elif event_type == "done":
+                tool_calls = event.get("tool_calls", [])
+                decisions_made = event.get("decisions_made", [])
 
-        # Add current message
-        contents.append(types.Content(role="user", parts=[types.Part.from_text(text=message)]))
-
-        tool_calls = []
-        max_iterations = 10  # Prevent infinite loops
-
-        for _ in range(max_iterations):
-            response = await asyncio.to_thread(
-                gemini_pool.generate_content,
-                model=self.model,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=CONTEXT_GRAPH_SYSTEM_PROMPT,
-                    tools=[self.tools],
-                    temperature=0.7,
-                ),
-            )
-
-            # Check if there are function calls
-            function_calls = []
-            text_parts = []
-            for candidate in response.candidates:
-                for part in candidate.content.parts:
-                    if part.function_call:
-                        function_calls.append(part.function_call)
-                    if part.text:
-                        text_parts.append(part.text)
-
-            if not function_calls:
-                # No more function calls — we have the final response
-                response_text = "\n".join(text_parts)
-                return {
-                    "response": response_text,
-                    "tool_calls": tool_calls,
-                    "decisions_made": [],
-                }
-
-            # Add the model's response to the conversation
-            contents.append(response.candidates[0].content)
-
-            # Execute each function call and add results
-            function_response_parts = []
-            for fc in function_calls:
-                tool_name = fc.name
-                tool_args = dict(fc.args) if fc.args else {}
-                tool_calls.append({"name": tool_name, "input": tool_args})
-
-                result = await execute_tool(tool_name, tool_args)
-                result_str = json.dumps(_strip_graph_data(result), indent=2, default=str)
-
-                function_response_parts.append(
-                    types.Part.from_function_response(
-                        name=tool_name,
-                        response={"result": result_str},
-                    )
-                )
-
-            contents.append(types.Content(role="user", parts=function_response_parts))
-
-        # If we exceeded max iterations, return what we have
+        response_text = (
+            "\n".join(text_parts)
+            if text_parts
+            else "I encountered an issue processing your request. Please try again."
+        )
         return {
-            "response": "I encountered an issue processing your request. Please try again.",
+            "response": response_text,
             "tool_calls": tool_calls,
-            "decisions_made": [],
+            "decisions_made": decisions_made,
         }
 
     async def query_stream(
         self, message: str, conversation_history: list[dict[str, str]] | None = None
     ):
-        """Send a query to the agent and stream the response with automatic key failover."""
-
-        # Emit agent context first
+        """Send a query to the agent and stream the response with Gemini -> Grok fallback."""
         yield {"type": "agent_context", "context": get_agent_context()}
 
-        # Build contents from conversation history
-        contents = []
+        messages: list[dict[str, Any]] = []
         if conversation_history:
             for msg in conversation_history[-6:]:
-                role = "user" if msg["role"] == "user" else "model"
-                contents.append(types.Content(role=role, parts=[types.Part.from_text(text=msg["content"])]))
+                role = "user" if msg["role"] == "user" else "assistant"
+                messages.append({"role": role, "content": msg["content"]})
+        messages.append({"role": "user", "content": message})
 
-        contents.append(types.Content(role="user", parts=[types.Part.from_text(text=message)]))
-
-        tool_calls = []
+        tool_calls: list[dict[str, Any]] = []
         tool_records: list[dict[str, Any]] = []
         text_chunks: list[str] = []
-        decisions_made = []
+        decisions_made: list[str] = []
+        active_provider = "gemini"
+        active_model = self.model
+        notified_fallback = False
         max_iterations = 10
 
         for _ in range(max_iterations):
-            response = await asyncio.to_thread(
-                gemini_pool.generate_content,
-                model=self.model,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=CONTEXT_GRAPH_SYSTEM_PROMPT,
-                    tools=[self.tools],
-                    temperature=0.7,
-                ),
+            llm_resp = await asyncio.to_thread(
+                llm_client.chat_completion,
+                messages=messages,
+                system_prompt=CONTEXT_GRAPH_SYSTEM_PROMPT,
+                tool_declarations=TOOL_DECLARATIONS,
+                temperature=0.7,
             )
+            active_provider = llm_resp.provider
+            active_model = llm_resp.model
 
-            function_calls = []
-            text_parts = []
-            for candidate in response.candidates:
-                for part in candidate.content.parts:
-                    if part.function_call:
-                        function_calls.append(part.function_call)
-                    if part.text:
-                        text_parts.append(part.text)
+            if active_provider != "gemini" and not notified_fallback:
+                notified_fallback = True
+                yield {
+                    "type": "provider_fallback",
+                    "from": "gemini",
+                    "to": active_provider,
+                    "model": active_model,
+                }
 
-            # Stream text parts
-            for text in text_parts:
-                text_chunks.append(text)
-                yield {"type": "text", "content": text}
+            if llm_resp.text:
+                text_chunks.append(llm_resp.text)
+                yield {"type": "text", "content": llm_resp.text}
 
-            if not function_calls:
+            if not llm_resp.tool_calls:
                 break
 
-            # Add model response to conversation
-            contents.append(response.candidates[0].content)
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": llm_resp.text,
+                    "tool_calls": llm_resp.tool_calls,
+                    "raw_gemini_content": llm_resp.raw_gemini_content,
+                }
+            )
 
-            # Execute function calls
-            function_response_parts = []
-            for fc in function_calls:
-                tool_name = fc.name
-                tool_args = dict(fc.args) if fc.args else {}
+            tool_results_payload: list[dict[str, Any]] = []
+            for tc in llm_resp.tool_calls:
+                tool_name = tc.name
+                tool_args = tc.arguments
                 tool_call = {"name": tool_name, "input": tool_args}
                 tool_calls.append(tool_call)
 
@@ -1128,23 +1081,25 @@ class ContextGraphAgent:
                     "output": result,
                 }
 
-                function_response_parts.append(
-                    types.Part.from_function_response(
-                        name=tool_name,
-                        response={"result": result_str},
-                    )
+                tool_results_payload.append(
+                    {
+                        "id": tc.id,
+                        "name": tool_name,
+                        "content": result_str,
+                    }
                 )
 
-            contents.append(types.Content(role="user", parts=function_response_parts))
+            messages.append({"role": "tool_results", "results": tool_results_payload})
 
         full_text = "\n\n".join(text_chunks)
         review_context = _extract_review_context(message, full_text, tool_records)
         if review_context:
             yield {"type": "review_context", "review_context": review_context}
 
-        # Final event with summary
         yield {
             "type": "done",
             "tool_calls": tool_calls,
             "decisions_made": decisions_made,
+            "provider": active_provider,
+            "model": active_model,
         }
