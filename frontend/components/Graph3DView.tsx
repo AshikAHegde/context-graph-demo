@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
-import { Canvas } from "@react-three/fiber";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Canvas, useFrame } from "@react-three/fiber";
 import { Html, Line, OrbitControls } from "@react-three/drei";
 import type { ThreeEvent } from "@react-three/fiber";
+import type { Mesh } from "three";
 
 export interface Graph3DNode {
   id: string;
@@ -11,6 +12,7 @@ export interface Graph3DNode {
   color?: string;
   size?: number;
   selected?: boolean;
+  pulsing?: boolean;
 }
 
 export interface Graph3DRelationship {
@@ -85,7 +87,12 @@ export function Graph3DView({
       style={{ width: "100%", height: "100%", display: "block" }}
       camera={{ position: [0, 0, cameraDistance], fov: 42, near: 0.1, far: 300 }}
       dpr={[1, 1.75]}
-      gl={{ alpha: false, antialias: true, powerPreference: "high-performance" }}
+      gl={{
+        alpha: false,
+        antialias: true,
+        preserveDrawingBuffer: true,
+        powerPreference: "high-performance",
+      }}
       onPointerMissed={onCanvasClick}
       fallback={
         <div className="graph-3d-fallback">
@@ -180,6 +187,16 @@ function GraphNodeMesh({
 }) {
   const color = node.color || "#718096";
   const scale = Math.min(0.38, Math.max(0.23, (node.size || 20) / 80));
+  const haloRef = useRef<Mesh>(null);
+
+  useFrame(({ clock }) => {
+    if (!haloRef.current) return;
+    if (node.pulsing) {
+      const pulse = 1 + 0.24 * Math.sin(clock.getElapsedTime() * 3.8);
+      const s = (node.selected ? scale * 1.75 : scale * 1.45) * pulse;
+      haloRef.current.scale.set(s, s, s);
+    }
+  });
 
   return (
     <group
@@ -198,12 +215,12 @@ function GraphNodeMesh({
       }}
       onPointerOut={onBlur}
     >
-      <mesh scale={node.selected ? scale * 1.6 : scale * 1.35}>
+      <mesh ref={haloRef} scale={node.selected ? scale * 1.65 : scale * 1.35}>
         <sphereGeometry args={[1, 24, 24]} />
         <meshBasicMaterial
           color={color}
           transparent
-          opacity={node.selected ? 0.28 : 0.12}
+          opacity={node.pulsing ? 0.36 : node.selected ? 0.28 : 0.12}
           depthWrite={false}
         />
       </mesh>

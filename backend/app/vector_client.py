@@ -11,9 +11,113 @@ from google.genai import types
 from neo4j import GraphDatabase
 
 from .config import config
-
-
+from .context_graph_client import convert_neo4j_value
 from .gemini_pool import gemini_pool
+
+
+NEGATIVE_OUTCOMES = {
+    "loan_defaulted",
+    "fraud_confirmed",
+    "escalated_issue",
+    "loss_incurred",
+    "policy_breach",
+    "defaulted",
+    "fraud",
+}
+
+POSITIVE_OUTCOMES = {
+    "loan_repaid",
+    "false_positive",
+    "compliant",
+    "no_issue",
+    "cleared",
+    "repaid",
+    "compliant_no_issue",
+}
+
+
+def classify_outcome_sentiment(real_outcome: Optional[str]) -> str:
+    """Classify a recorded real-world outcome into positive/negative/neutral/unknown."""
+    if not real_outcome:
+        return "unknown"
+    normalized = real_outcome.strip().lower().replace(" ", "_")
+    if normalized in NEGATIVE_OUTCOMES or "default" in normalized or "fraud_confirmed" in normalized:
+        return "negative"
+    if normalized in POSITIVE_OUTCOMES or "repaid" in normalized or "false_positive" in normalized or "compliant" in normalized:
+        return "positive"
+    return "neutral"
+
+
+def build_decision_embedding_text(decision: dict) -> str:
+    """Build enriched text representation combining case reasoning, human review/override, and real outcome."""
+    parts = [
+        f"Category: {decision.get('category', 'unknown')}",
+        f"Decision: {decision.get('human_decision') or decision.get('decision_type', 'unknown')}",
+    ]
+    risk_factors = decision.get("risk_factors") or []
+    if risk_factors:
+        parts.append(f"Risk factors: {', '.join(str(r) for r in risk_factors)}")
+
+    reasoning = decision.get("reasoning") or decision.get("reasoning_summary") or ""
+    if reasoning:
+        parts.append(f"Case reasoning: {reasoning}")
+
+    if decision.get("human_decision") or decision.get("review_rationale"):
+        ai_rec = decision.get("ai_recommendation")
+        human_dec = decision.get("human_decision")
+        override_tag = " [HUMAN OVERRIDE]" if decision.get("is_human_override") else ""
+        reviewer = decision.get("reviewed_by") or "Reviewer"
+        role = decision.get("reviewer_role")
+        reviewer_label = f"{reviewer} ({role})" if role else reviewer
+        parts.append(
+            f"Human review{override_tag}: {reviewer_label} chose {human_dec}"
+            + (f" (AI recommended {ai_rec})" if ai_rec else "")
+        )
+        if decision.get("review_rationale"):
+            parts.append(f"Human rationale: {decision['review_rationale']}")
+
+    if decision.get("real_outcome"):
+        sentiment = classify_outcome_sentiment(decision["real_outcome"])
+        parts.append(f"Verified real-world outcome ({sentiment}): {decision['real_outcome']}")
+        if decision.get("outcome_notes"):
+            parts.append(f"Outcome notes: {decision['outcome_notes']}")
+
+    return "\n".join(parts)
+
+
+def _enrich_precedent_record(record_dict: dict) -> dict:
+    """Attach outcome sentiment, learning signal, and outcome-aware score boost."""
+    converted = convert_neo4j_value(record_dict)
+    base_score = float(converted.get("semantic_similarity") or converted.get("combined_score") or 0.0)
+    real_outcome = converted.get("real_outcome")
+    sentiment = classify_outcome_sentiment(real_outcome)
+    is_override = bool(converted.get("is_human_override"))
+
+    signals: list[str] = []
+    boost = 0.0
+
+    if is_override:
+        boost += 0.02
+        signals.append(
+            f"Human Override: {converted.get('reviewed_by') or 'Reviewer'} chose "
+            f"{converted.get('human_decision')} instead of AI recommendation {converted.get('ai_recommendation')}"
+        )
+
+    if real_outcome:
+        boost += 0.04
+        if sentiment == "negative":
+            signals.append(
+                f"ADVERSE OUTCOME WARNING ({real_outcome}): exercise heightened caution if current case resembles this precedent"
+            )
+        elif sentiment == "positive":
+            signals.append(f"VERIFIED POSITIVE OUTCOME ({real_outcome})")
+        else:
+            signals.append(f"VERIFIED OUTCOME ({real_outcome})")
+
+    converted["outcome_sentiment"] = sentiment
+    converted["learning_signal"] = " | ".join(signals) if signals else None
+    converted["combined_score"] = min(1.0, round(base_score + boost, 6))
+    return converted
 
 
 class VectorClient:
@@ -68,35 +172,51 @@ class VectorClient:
         """Search decisions by semantic similarity to query."""
         query_embedding = self.generate_embedding(query)
 
-        category_filter = "WHERE d.category = $category" if category else ""
+        category_filter = "AND d.category = $category" if category else ""
+        fetch_limit = max(limit * 4, 25)
 
         with self.driver.session(database=self.database) as session:
             result = session.run(
                 f"""
-                MATCH (d:Decision)
-                {category_filter}
                 CALL db.index.vector.queryNodes(
                     'decision_reasoning_idx',
-                    $limit,
+                    $fetch_limit,
                     $query_embedding
-                ) YIELD node, score
-                WHERE node = d
+                ) YIELD node AS d, score
+                WHERE d:Decision {category_filter}
                 RETURN d.id AS id,
                        d.decision_type AS decision_type,
                        d.category AS category,
+                       d.status AS status,
+                       d.reasoning AS reasoning,
                        d.reasoning_summary AS reasoning_summary,
                        d.decision_timestamp AS decision_timestamp,
                        d.confidence_score AS confidence_score,
+                       d.risk_factors AS risk_factors,
+                       d.ai_recommendation AS ai_recommendation,
+                       d.human_decision AS human_decision,
+                       d.is_human_override AS is_human_override,
+                       d.reviewed_by AS reviewed_by,
+                       d.reviewer_role AS reviewer_role,
+                       d.review_rationale AS review_rationale,
+                       d.reviewed_at AS reviewed_at,
+                       d.review_status AS review_status,
+                       d.real_outcome AS real_outcome,
+                       d.outcome_status AS outcome_status,
+                       d.outcome_notes AS outcome_notes,
+                       d.outcome_recorded_at AS outcome_recorded_at,
                        score AS semantic_similarity
                 ORDER BY score DESC
                 """,
                 {
                     "query_embedding": query_embedding,
-                    "limit": limit,
+                    "fetch_limit": fetch_limit,
                     "category": category,
                 },
             )
-            return [dict(record) for record in result]
+            enriched = [_enrich_precedent_record(dict(record)) for record in result]
+            enriched.sort(key=lambda r: r.get("combined_score", 0.0), reverse=True)
+            return enriched[:limit]
 
     def search_policies_semantic(
         self,
@@ -123,7 +243,7 @@ class VectorClient:
                 """,
                 {"query_embedding": query_embedding, "limit": limit},
             )
-            return [dict(record) for record in result]
+            return [convert_neo4j_value(dict(record)) for record in result]
 
     # ============================================
     # HYBRID SEARCH (Semantic + Structural)
@@ -138,42 +258,58 @@ class VectorClient:
         limit: int = 5,
     ) -> list[dict]:
         """
-        Find precedent decisions using semantic similarity.
-
-        Uses text embeddings (reasoning_embedding) to find decisions with
-        similar reasoning to the given scenario.
+        Find precedent decisions using semantic similarity enriched with
+        human overrides and verified real-world outcomes.
         """
         query_embedding = self.generate_embedding(scenario)
 
         category_filter = "AND d.category = $category" if category else ""
+        fetch_limit = max(limit * 4, 25)
 
         with self.driver.session(database=self.database) as session:
             result = session.run(
                 f"""
                 CALL db.index.vector.queryNodes(
                     'decision_reasoning_idx',
-                    $limit,
+                    $fetch_limit,
                     $query_embedding
                 ) YIELD node AS d, score AS semantic_score
                 WHERE d:Decision {category_filter}
                 RETURN d.id AS id,
                        d.decision_type AS decision_type,
                        d.category AS category,
+                       d.status AS status,
+                       d.reasoning AS reasoning,
                        d.reasoning_summary AS reasoning_summary,
                        d.decision_timestamp AS decision_timestamp,
+                       d.confidence_score AS confidence_score,
+                       d.risk_factors AS risk_factors,
+                       d.ai_recommendation AS ai_recommendation,
+                       d.human_decision AS human_decision,
+                       d.is_human_override AS is_human_override,
+                       d.reviewed_by AS reviewed_by,
+                       d.reviewer_role AS reviewer_role,
+                       d.review_rationale AS review_rationale,
+                       d.reviewed_at AS reviewed_at,
+                       d.review_status AS review_status,
+                       d.real_outcome AS real_outcome,
+                       d.outcome_status AS outcome_status,
+                       d.outcome_notes AS outcome_notes,
+                       d.outcome_recorded_at AS outcome_recorded_at,
                        semantic_score AS combined_score,
                        semantic_score AS semantic_similarity,
                        null AS structural_similarity
                 ORDER BY semantic_score DESC
-                LIMIT $limit
                 """,
                 {
                     "query_embedding": query_embedding,
                     "category": category,
-                    "limit": limit,
+                    "fetch_limit": fetch_limit,
                 },
             )
-            return [dict(record) for record in result]
+            enriched = [_enrich_precedent_record(dict(record)) for record in result]
+            enriched.sort(key=lambda r: r.get("combined_score", 0.0), reverse=True)
+            return enriched[:limit]
 
     def find_similar_decisions_hybrid(
         self,
@@ -240,7 +376,7 @@ class VectorClient:
                     "limit": limit,
                 },
             )
-            return [dict(record) for record in result]
+            return [convert_neo4j_value(dict(record)) for record in result]
 
     # ============================================
     # EMBEDDING STORAGE

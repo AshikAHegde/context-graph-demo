@@ -3,8 +3,11 @@ FastAPI application for the Context Graph platform.
 Provides REST API endpoints for the frontend and agent interactions.
 """
 
+import asyncio
+from datetime import datetime, timezone
 import json
 import logging
+import re
 import traceback
 import uuid
 from contextlib import asynccontextmanager
@@ -19,20 +22,48 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from sse_starlette.sse import EventSourceResponse
 
-from .agent import ContextGraphAgent
+from .agent import ContextGraphAgent, get_graph_data_for_entity
+from .audit_pdf import build_audit_dossier_data, render_audit_pdf
 from .config import config
+
+
+def _json_default(obj):
+    """Fallback JSON serializer for Neo4j DateTime/Date and custom objects."""
+    if hasattr(obj, "isoformat"):
+        return obj.isoformat()
+    return str(obj)
+
+
+def _sse_json(payload) -> str:
+    """Serialize SSE event payloads safely to JSON."""
+    return json.dumps(payload, default=_json_default)
 from .context_graph_client import context_graph_client
 from .gds_client import gds_client
 from .models import (
+    AuditPdfExportRequest,
+    BacktestExplainRequest,
+    CaseWhatIfRequest,
     ChatRequest,
     ChatResponse,
     DecisionRequest,
-    GraphData
+    GraphData,
+    HumanReviewRequest,
+    OutcomeUpdateRequest,
+    PolicyBacktestRequest,
+    TippingPointRequest,
 )
-from .vector_client import vector_client
+from .simulator import (
+    evaluate_case_what_if,
+    explain_policy_backtest,
+    find_tipping_points,
+    get_case_simulation_context_payload,
+    list_simulation_policies,
+    run_policy_backtest,
+)
+from .vector_client import build_decision_embedding_text, vector_client
 
 
 @asynccontextmanager
@@ -85,6 +116,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition", "X-Audit-SHA256", "X-Audit-Report-Id"],
 )
 
 
@@ -197,18 +229,18 @@ async def chat_stream(request: ChatRequest):
                             if event["type"] == "agent_context":
                                 yield {
                                     "event": "agent_context",
-                                    "data": json.dumps(event["context"]),
+                                    "data": _sse_json(event["context"]),
                                 }
                             elif event["type"] == "text":
                                 yield {
                                     "event": "text",
-                                    "data": json.dumps({"content": event["content"]}),
+                                    "data": _sse_json({"content": event["content"]}),
                                 }
                             elif event["type"] == "tool_use":
                                 logger.info(f"Tool use: {event['name']}")
                                 yield {
                                     "event": "tool_use",
-                                    "data": json.dumps(
+                                    "data": _sse_json(
                                         {
                                             "name": event["name"],
                                             "input": event.get("input", {}),
@@ -219,18 +251,28 @@ async def chat_stream(request: ChatRequest):
                                 logger.info(f"Tool result: {event['name']}")
                                 yield {
                                     "event": "tool_result",
-                                    "data": json.dumps(
+                                    "data": _sse_json(
                                         {
                                             "name": event["name"],
                                             "output": event.get("output"),
                                         }
                                     ),
                                 }
+                            elif event["type"] == "review_context":
+                                yield {
+                                    "event": "review_context",
+                                    "data": _sse_json({"review_context": event["review_context"]}),
+                                }
+                            elif event["type"] == "simulation_context":
+                                yield {
+                                    "event": "simulation_context",
+                                    "data": _sse_json({"simulation_context": event["simulation_context"]}),
+                                }
                             elif event["type"] == "done":
                                 logger.info("Stream completed successfully")
                                 yield {
                                     "event": "done",
-                                    "data": json.dumps(
+                                    "data": _sse_json(
                                         {
                                             "session_id": session_id,
                                             "tool_calls": event.get("tool_calls", []),
@@ -242,14 +284,14 @@ async def chat_stream(request: ChatRequest):
                                 logger.error(f"Agent error: {event.get('error')}")
                                 yield {
                                     "event": "error",
-                                    "data": json.dumps({"error": event.get("error")}),
+                                    "data": _sse_json({"error": event.get("error")}),
                                 }
 
                         except asyncio.TimeoutError:
                             # Send keep-alive ping to prevent connection timeout
                             yield {
                                 "event": "ping",
-                                "data": json.dumps({"keepalive": True}),
+                                "data": _sse_json({"keepalive": True}),
                             }
                 finally:
                     # Ensure the agent task is cleaned up
@@ -264,7 +306,7 @@ async def chat_stream(request: ChatRequest):
             logger.error(f"Stream error: {traceback.format_exc()}")
             yield {
                 "event": "error",
-                "data": json.dumps({"error": str(e)}),
+                "data": _sse_json({"error": str(e)}),
             }
 
     return EventSourceResponse(event_generator(), ping=20)
@@ -317,17 +359,136 @@ async def get_customer_decisions(
 async def list_decisions(
     category: Optional[str] = None,
     decision_type: Optional[str] = None,
+    review_status: Optional[str] = None,
+    outcome_status: Optional[str] = None,
+    is_human_override: Optional[bool] = None,
     limit: int = 20,
 ):
-    """List recent decisions with optional filters."""
+    """List recent decisions with optional review and outcome filters."""
     try:
         decisions = context_graph_client.list_decisions(
             category=category,
             decision_type=decision_type,
+            review_status=review_status,
+            outcome_status=outcome_status,
+            is_human_override=is_human_override,
             limit=limit,
         )
         return {"decisions": decisions}
     except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/decisions/review")
+async def submit_human_review(request: HumanReviewRequest):
+    """
+    Persist a human-in-the-loop decision (with automatic override detection),
+    link entities/policies/precedents, and immediately index it into vector search.
+    """
+    try:
+        is_human_override = (
+            request.human_decision.strip().lower()
+            != request.ai_recommendation.strip().lower()
+        )
+        embedding_payload = {
+            "category": request.category,
+            "decision_type": request.human_decision,
+            "reasoning": request.reasoning,
+            "risk_factors": request.risk_factors,
+            "ai_recommendation": request.ai_recommendation,
+            "human_decision": request.human_decision,
+            "is_human_override": is_human_override,
+            "reviewed_by": request.reviewed_by,
+            "reviewer_role": request.reviewer_role,
+            "review_rationale": request.review_rationale,
+        }
+        reasoning_embedding = None
+        try:
+            embedding_text = build_decision_embedding_text(embedding_payload)
+            reasoning_embedding = vector_client.generate_embedding(embedding_text)
+        except Exception as emb_err:
+            logger.warning(f"Could not generate review embedding: {emb_err}")
+
+        decision_id = context_graph_client.record_decision(
+            decision_type=request.human_decision,
+            category=request.category,
+            reasoning=request.reasoning,
+            reasoning_summary=request.reasoning_summary,
+            customer_id=request.customer_id,
+            account_id=request.account_id,
+            transaction_id=request.transaction_id,
+            risk_factors=request.risk_factors,
+            precedent_ids=request.precedent_ids,
+            policy_ids=request.policy_ids,
+            confidence_score=request.confidence_score,
+            session_id=request.session_id,
+            reasoning_embedding=reasoning_embedding,
+            source_system="human_review",
+            ai_recommendation=request.ai_recommendation,
+            human_decision=request.human_decision,
+            is_human_override=is_human_override,
+            reviewed_by=request.reviewed_by,
+            reviewer_role=request.reviewer_role,
+            review_rationale=request.review_rationale,
+            review_status="reviewed",
+            outcome_status="pending",
+        )
+
+        decision = context_graph_client.get_decision(decision_id)
+        graph_data = get_graph_data_for_entity(decision_id, depth=2)
+        return {
+            "success": True,
+            "decision_id": decision_id,
+            "is_human_override": is_human_override,
+            "decision": decision,
+            "graph_data": graph_data,
+        }
+    except Exception as e:
+        logger.error(f"Human review error: {traceback.format_exc()}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.patch("/api/decisions/{decision_id}/outcome")
+async def record_decision_outcome(decision_id: str, request: OutcomeUpdateRequest):
+    """Record or update a real-world outcome on a decision and refresh its vector embedding."""
+    try:
+        existing = context_graph_client.get_decision(decision_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="Decision not found")
+
+        embedding_payload = {
+            **existing,
+            "real_outcome": request.real_outcome,
+            "outcome_notes": request.outcome_notes,
+        }
+        reasoning_embedding = None
+        try:
+            embedding_text = build_decision_embedding_text(embedding_payload)
+            reasoning_embedding = vector_client.generate_embedding(embedding_text)
+        except Exception as emb_err:
+            logger.warning(f"Could not refresh outcome embedding: {emb_err}")
+
+        updated = context_graph_client.record_outcome(
+            decision_id=decision_id,
+            real_outcome=request.real_outcome,
+            outcome_notes=request.outcome_notes,
+            outcome_recorded_by=request.outcome_recorded_by,
+            reasoning_embedding=reasoning_embedding,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="Decision not found")
+
+        full_decision = context_graph_client.get_decision(decision_id)
+        graph_data = get_graph_data_for_entity(decision_id, depth=2)
+        return {
+            "success": True,
+            "decision": full_decision,
+            "graph_data": graph_data,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Outcome update error: {traceback.format_exc()}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -369,11 +530,54 @@ async def create_decision(request: DecisionRequest):
 
 
 @app.get("/api/decisions/{decision_id}/similar")
-async def find_similar_decisions(decision_id: str, limit: int = 5):
-    """Find structurally similar decisions using FastRP embeddings."""
+async def find_similar_decisions(
+    decision_id: str,
+    limit: int = 5,
+    similarity_type: str = "hybrid",
+):
+    """Find similar decisions using hybrid or semantic similarity."""
     try:
-        similar = gds_client.find_similar_decisions_knn(decision_id, limit)
-        return {"similar_decisions": similar}
+        results: list[dict] = []
+        sim_mode = similarity_type
+
+        try:
+            hybrid = vector_client.find_similar_decisions_hybrid(decision_id, limit=limit)
+            for item in hybrid:
+                if item.get("id") != decision_id:
+                    results.append(
+                        {
+                            "decision": item,
+                            "similarity_score": float(item.get("combined_score") or 0.0),
+                            "similarity_type": "hybrid",
+                        }
+                    )
+        except Exception:
+            results = []
+
+        if not results:
+            decision = context_graph_client.get_decision(decision_id)
+            if decision and decision.get("reasoning"):
+                semantic = vector_client.search_decisions_semantic(
+                    query=decision["reasoning"],
+                    limit=limit + 1,
+                    category=decision.get("category"),
+                )
+                sim_mode = "semantic"
+                for item in semantic:
+                    if item.get("id") != decision_id:
+                        results.append(
+                            {
+                                "decision": item,
+                                "similarity_score": float(
+                                    item.get("semantic_similarity")
+                                    or item.get("combined_score")
+                                    or 0.0
+                                ),
+                                "similarity_type": sim_mode,
+                            }
+                        )
+
+        return results[:limit]
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -616,6 +820,230 @@ async def batch_update_embeddings(limit: int = 100):
         count = vector_client.batch_update_decision_embeddings(limit)
         return {"updated_count": count}
     except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ============================================
+# READ-ONLY WHAT-IF & POLICY IMPACT SIMULATOR
+# ============================================
+
+
+@app.get("/api/simulate/case/{decision_id}/context")
+async def get_simulation_case_context(decision_id: str):
+    """Get read-only baseline scenario inputs & policy parameters for a decision."""
+    try:
+        payload = await asyncio.to_thread(get_case_simulation_context_payload, decision_id)
+        if not payload:
+            raise HTTPException(status_code=404, detail="Decision not found")
+        return payload
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/simulate/what-if")
+async def simulate_case_what_if(request: CaseWhatIfRequest):
+    """Run a zero-mutation counterfactual simulation for a single decision."""
+    try:
+        result = await asyncio.to_thread(
+            evaluate_case_what_if,
+            request.decision_id,
+            request.modified_inputs.model_dump(),
+            request.use_ai_reasoning,
+        )
+        if not result:
+            raise HTTPException(status_code=404, detail="Decision not found")
+        return result
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/simulate/tipping-point")
+async def simulate_case_tipping_point(request: TippingPointRequest):
+    """Discover minimal counterfactual adjustments that flip a rejection/escalation."""
+    try:
+        current_inputs = (
+            request.current_inputs.model_dump() if request.current_inputs else None
+        )
+        result = await asyncio.to_thread(
+            find_tipping_points, request.decision_id, current_inputs
+        )
+        if not result:
+            raise HTTPException(status_code=404, detail="Decision not found")
+        return result
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/simulate/policies")
+async def get_simulator_policies():
+    """List Neo4j policies enriched with parsed baseline sandbox parameters."""
+    try:
+        policies = await asyncio.to_thread(list_simulation_policies)
+        return {"read_only": True, "policies": policies}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/simulate/policy-backtest")
+async def simulate_policy_backtest(request: PolicyBacktestRequest):
+    """Replay modified policy parameters across historical decisions in memory."""
+    try:
+        result = await asyncio.to_thread(
+            run_policy_backtest,
+            request.policy_id,
+            request.modified_parameters.model_dump(),
+            request.category,
+            request.limit,
+        )
+        if not result:
+            raise HTTPException(status_code=404, detail="Policy not found")
+        return result
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/simulate/policy-backtest/explain")
+async def explain_simulator_policy_backtest(request: BacktestExplainRequest):
+    """Selective on-demand AI narrative for a policy backtest or selected flipped case."""
+    try:
+        result = await asyncio.to_thread(
+            explain_policy_backtest,
+            request.policy_name,
+            request.baseline_parameters.model_dump(),
+            request.modified_parameters.model_dump(),
+            request.impact_summary,
+            request.tradeoff_metrics,
+            request.selected_case,
+        )
+        return {"read_only": True, **result}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ============================================
+# REGULATOR-READY AUDIT DOSSIER PDF EXPORT
+# ============================================
+
+
+def _build_and_render_audit_pdf(
+    decision_id: Optional[str] = None,
+    live_evaluation: Optional[dict] = None,
+    graph_image_base64: Optional[str] = None,
+) -> Optional[tuple[bytes, str, dict]]:
+    """Build audit dossier from Neo4j / live evaluation and render PDF bytes."""
+    dossier = build_audit_dossier_data(
+        decision_id=decision_id,
+        live_evaluation=live_evaluation,
+        graph_image_base64=graph_image_base64,
+    )
+    if not dossier:
+        return None
+    pdf_bytes = render_audit_pdf(dossier)
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", dossier["decision_id"])[:24] or "Decision"
+    date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    filename = f"Audit_Dossier_{safe_id}_{date_str}.pdf"
+    return pdf_bytes, filename, dossier
+
+
+@app.get("/api/decisions/{decision_id}/audit-pdf")
+async def download_decision_audit_pdf_get(decision_id: str):
+    """Download regulator-ready Audit Dossier PDF for a persisted Neo4j decision."""
+    try:
+        rendered = await asyncio.to_thread(_build_and_render_audit_pdf, decision_id)
+        if not rendered:
+            raise HTTPException(status_code=404, detail="Decision not found")
+        pdf_bytes, filename, dossier = rendered
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "X-Audit-SHA256": dossier["sha256"],
+                "X-Audit-Report-Id": dossier["report_id"],
+            },
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Audit PDF generation error: {traceback.format_exc()}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/decisions/{decision_id}/audit-pdf")
+async def download_decision_audit_pdf_post(
+    decision_id: str,
+    request: Optional[AuditPdfExportRequest] = None,
+):
+    """Export regulator-ready Audit Dossier PDF for a persisted decision with optional graph snapshot."""
+    try:
+        live_eval = (
+            request.live_evaluation.model_dump()
+            if request and request.live_evaluation
+            else None
+        )
+        img_b64 = request.graph_image_base64 if request else None
+        rendered = await asyncio.to_thread(
+            _build_and_render_audit_pdf, decision_id, live_eval, img_b64
+        )
+        if not rendered:
+            raise HTTPException(status_code=404, detail="Decision not found")
+        pdf_bytes, filename, dossier = rendered
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "X-Audit-SHA256": dossier["sha256"],
+                "X-Audit-Report-Id": dossier["report_id"],
+            },
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Audit PDF generation error: {traceback.format_exc()}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/audit-pdf/export")
+async def export_unified_audit_pdf(request: AuditPdfExportRequest):
+    """Unified Audit Dossier PDF export supporting persisted decisions and live chat evaluations."""
+    if not request.decision_id and not request.live_evaluation:
+        raise HTTPException(
+            status_code=400,
+            detail="Either decision_id or live_evaluation must be provided.",
+        )
+    try:
+        live_eval = request.live_evaluation.model_dump() if request.live_evaluation else None
+        rendered = await asyncio.to_thread(
+            _build_and_render_audit_pdf,
+            request.decision_id,
+            live_eval,
+            request.graph_image_base64,
+        )
+        if not rendered:
+            raise HTTPException(status_code=404, detail="Decision or evaluation context not found")
+        pdf_bytes, filename, dossier = rendered
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "X-Audit-SHA256": dossier["sha256"],
+                "X-Audit-Report-Id": dossier["report_id"],
+            },
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Audit PDF generation error: {traceback.format_exc()}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

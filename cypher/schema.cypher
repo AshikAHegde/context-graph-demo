@@ -35,6 +35,9 @@ CREATE INDEX account_number_idx IF NOT EXISTS FOR (a:Account) ON (a.account_numb
 CREATE INDEX transaction_type_idx IF NOT EXISTS FOR (t:Transaction) ON (t.type);
 CREATE INDEX decision_type_category_idx IF NOT EXISTS FOR (d:Decision) ON (d.decision_type, d.category);
 CREATE INDEX decision_timestamp_idx IF NOT EXISTS FOR (d:Decision) ON (d.decision_timestamp);
+CREATE INDEX decision_review_status_idx IF NOT EXISTS FOR (d:Decision) ON (d.review_status);
+CREATE INDEX decision_outcome_status_idx IF NOT EXISTS FOR (d:Decision) ON (d.outcome_status);
+CREATE INDEX decision_human_override_idx IF NOT EXISTS FOR (d:Decision) ON (d.is_human_override);
 CREATE INDEX transaction_timestamp_idx IF NOT EXISTS FOR (t:Transaction) ON (t.timestamp);
 CREATE INDEX policy_category_idx IF NOT EXISTS FOR (p:Policy) ON (p.category);
 
@@ -160,6 +163,19 @@ OPTIONS {indexConfig: {`vector.dimensions`: 768, `vector.similarity_function`: '
 //   risk_factors: list<string> (e.g., ['high_amount', 'new_account', 'unusual_pattern'])
 //   source_system: string
 //   session_id: string (agent session that made decision)
+//   ai_recommendation: string ('approval', 'rejection', 'escalation')
+//   human_decision: string ('approval', 'rejection', 'escalation')
+//   is_human_override: boolean
+//   reviewed_by: string
+//   reviewer_role: string
+//   review_rationale: string
+//   reviewed_at: datetime
+//   review_status: string ('reviewed')
+//   real_outcome: string ('loan_repaid', 'loan_defaulted', 'fraud_confirmed', 'false_positive', 'compliant', ...)
+//   outcome_status: string ('pending', 'recorded')
+//   outcome_notes: string
+//   outcome_recorded_at: datetime
+//   outcome_recorded_by: string
 //   fastrp_embedding: list<float> (128 dims, structural similarity)
 //   reasoning_embedding: list<float> (1536 dims, semantic similarity)
 //   created_at: datetime

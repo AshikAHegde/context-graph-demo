@@ -12,7 +12,12 @@ import {
   CloseButton,
   Spinner,
 } from "@chakra-ui/react";
-import type { GraphData, GraphNode, GraphRelationship } from "@/lib/api";
+import type {
+  GraphData,
+  GraphNode,
+  GraphRelationship,
+  SimulationOverlay,
+} from "@/lib/api";
 import { expandNode, getRelationshipsBetween } from "@/lib/api";
 import dynamic from "next/dynamic";
 import type {
@@ -91,6 +96,79 @@ interface ContextGraphViewProps {
   theme?: "light" | "dark";
   height?: string;
   showLegend?: boolean;
+  simulationOverlay?: SimulationOverlay | null;
+  onExitSimulation?: () => void;
+}
+
+function getNodeCaption(node: GraphNode): string {
+  const props = node.properties || {};
+  const primaryLabel = node.labels[0] || "Node";
+  const isSchemaNode = props.isSchemaNode as boolean;
+  const count = props.count as number;
+
+  let caption: string | undefined;
+
+  if (typeof props.name === "string" && props.name.trim()) {
+    caption = props.name;
+  } else if (typeof props.first_name === "string" && props.first_name.trim()) {
+    const last =
+      typeof props.last_name === "string" && props.last_name.trim()
+        ? ` ${props.last_name}`
+        : "";
+    caption = `${props.first_name}${last}`;
+  } else if (node.labels.includes("Decision")) {
+    const dtype =
+      typeof props.decision_type === "string"
+        ? props.decision_type.replace(/_/g, " ")
+        : "Decision";
+    const cat =
+      typeof props.category === "string" && props.category.trim()
+        ? ` (${props.category})`
+        : "";
+    const tag = props.real_outcome
+      ? ` · ${String(props.real_outcome).replace(/_/g, " ")}`
+      : props.is_human_override
+        ? " · Override"
+        : "";
+    caption = `${dtype}${cat}${tag}`;
+  } else if (node.labels.includes("Account")) {
+    caption =
+      (props.account_number as string) ||
+      (props.account_type as string) ||
+      "Account";
+  } else if (node.labels.includes("Transaction")) {
+    const txnType =
+      typeof props.type === "string" && props.type.trim() ? props.type : "txn";
+    if (typeof props.amount === "number") {
+      caption = `${txnType} $${props.amount.toLocaleString()}`;
+    } else {
+      caption = (props.transaction_id as string) || txnType;
+    }
+  } else if (node.labels.includes("Alert")) {
+    caption =
+      (props.alert_type as string) ||
+      (props.alert_number as string) ||
+      "Alert";
+  } else if (node.labels.includes("SupportTicket")) {
+    caption =
+      (props.subject as string) ||
+      (props.ticket_number as string) ||
+      (props.ticket_type as string) ||
+      "Ticket";
+  } else if (typeof props.decision_type === "string" && props.decision_type.trim()) {
+    caption = props.decision_type.replace(/_/g, " ");
+  } else if (typeof props.title === "string" && props.title.trim()) {
+    caption = props.title;
+  } else if (typeof props.id === "string" && props.id.trim()) {
+    caption = props.id.slice(0, 8);
+  } else {
+    caption = primaryLabel;
+  }
+
+  if (isSchemaNode && count !== undefined) {
+    return `${caption} (${count})`;
+  }
+  return caption;
 }
 
 export function ContextGraphView({
@@ -104,6 +182,8 @@ export function ContextGraphView({
   theme = "dark",
   height = "100%",
   showLegend = true,
+  simulationOverlay = null,
+  onExitSimulation,
 }: ContextGraphViewProps) {
   const [selectedElement, setSelectedElement] =
     useState<SelectedElement | null>(null);
@@ -123,80 +203,111 @@ export function ContextGraphView({
     graphData,
   );
 
-  // Update internal graph data when prop changes
+  // Update internal graph data and clear stale selection when prop changes
   useEffect(() => {
-    if (graphData) {
-      setInternalGraphData(graphData);
-      // Reset expanded nodes when new graph data comes in
-      setExpandedNodeIds(new Set());
-    }
+    setInternalGraphData(graphData);
+    setExpandedNodeIds(new Set());
+    setSelectedElement(null);
+    setInternalSelectedNodeId(null);
+    setInternalSelectedRelId(null);
   }, [graphData]);
+
+  // Keep selected node synced with external selection (supports both elementId and property id)
+  useEffect(() => {
+    if (!selectedNodeId) {
+      setInternalSelectedNodeId(null);
+      return;
+    }
+    const matched = internalGraphData?.nodes.find(
+      (n) => n.id === selectedNodeId || n.properties?.id === selectedNodeId,
+    );
+    if (matched) {
+      setInternalSelectedNodeId(matched.id);
+    }
+  }, [selectedNodeId, internalGraphData]);
 
   // Notify parent when decision nodes change (excluding schema nodes)
   useEffect(() => {
-    if (internalGraphData && onDecisionNodesChange) {
-      const decisionNodes = internalGraphData.nodes.filter(
-        (node) =>
-          node.labels.includes("Decision") && !node.properties.isSchemaNode,
-      );
-      onDecisionNodesChange(decisionNodes);
+    if (onDecisionNodesChange) {
+      if (!internalGraphData) {
+        onDecisionNodesChange([]);
+      } else {
+        const decisionNodes = internalGraphData.nodes.filter(
+          (node) =>
+            node.labels.includes("Decision") && !node.properties.isSchemaNode,
+        );
+        onDecisionNodesChange(decisionNodes);
+      }
     }
   }, [internalGraphData, onDecisionNodesChange]);
 
-  // Transform graph data to NVL format
+  // Transform graph data to NVL format (with optional Read-Only Simulation overlays)
   const nvlData = useMemo(() => {
     if (!internalGraphData) return { nodes: [], relationships: [] };
 
+    const modifiedPolicies = new Set(simulationOverlay?.modified_policy_ids || []);
+    const flippedDecisions = simulationOverlay?.flipped_decision_states || {};
+    const flippedEdges = new Set(simulationOverlay?.flipped_edge_ids || []);
+
     const nodes: NvlNode[] = internalGraphData.nodes.map((node) => {
       const primaryLabel = node.labels[0] || "Unknown";
-      const isSchemaNode = node.properties.isSchemaNode as boolean;
-      const count = node.properties.count as number;
       const isExpanded = expandedNodeIds.has(node.id);
-
-      let caption =
-        (node.properties.name as string) ||
-        (node.properties.first_name as string) ||
-        (node.properties.decision_type as string) ||
-        node.id.slice(0, 8);
-
-      // Add count to caption for schema nodes
-      if (isSchemaNode && count !== undefined) {
-        caption = `${caption} (${count})`;
-      }
-
+      let caption = getNodeCaption(node);
       const isSelected = internalSelectedNodeId === node.id;
+
+      const flipState = flippedDecisions[node.id];
+      const isModPolicy = modifiedPolicies.has(node.id);
+
+      let color = isSelected
+        ? "#E53E3E"
+        : isExpanded
+          ? "#38A169"
+          : NODE_COLORS[primaryLabel] || "#718096";
+      let size = isSelected
+        ? (NODE_SIZES[primaryLabel] || 20) * 1.3
+        : NODE_SIZES[primaryLabel] || 20;
+      let pulsing = false;
+
+      if (isModPolicy) {
+        color = "#38bdf8";
+        size = (NODE_SIZES[primaryLabel] || 26) * 1.45;
+        pulsing = true;
+      } else if (flipState) {
+        color = flipState.direction === "to_approved" ? "#22c55e" : "#ef4444";
+        size = (NODE_SIZES[primaryLabel] || 25) * 1.4;
+        caption = `${flipState.original} → ${flipState.simulated}`;
+        pulsing = true;
+      }
 
       return {
         id: node.id,
         caption,
-        color: isSelected
-          ? "#E53E3E"
-          : isExpanded
-            ? "#38A169" // Green for expanded nodes
-            : NODE_COLORS[primaryLabel] || "#718096",
-        size: isSelected
-          ? (NODE_SIZES[primaryLabel] || 20) * 1.3
-          : NODE_SIZES[primaryLabel] || 20,
-        selected: isSelected,
+        color,
+        size,
+        selected: isSelected || isModPolicy || Boolean(flipState),
+        pulsing,
       };
     });
 
     const relationships: NvlRelationship[] =
       internalGraphData.relationships.map((rel) => {
         const isSelected = internalSelectedRelId === rel.id;
+        const isFlippedEdge = flippedEdges.has(rel.id);
         return {
           id: rel.id,
           from: rel.startNodeId,
           to: rel.endNodeId,
-          caption: rel.type,
-          color: isSelected
-            ? "#E53E3E"
-            : rel.type === "CAUSED"
+          caption: isFlippedEdge ? `${rel.type} (FLIPPED)` : rel.type,
+          color: isFlippedEdge
+            ? "#38bdf8"
+            : isSelected
               ? "#E53E3E"
-              : rel.type === "INFLUENCED"
-                ? "#D69E2E"
-                : "#A0AEC0",
-          selected: isSelected,
+              : rel.type === "CAUSED"
+                ? "#E53E3E"
+                : rel.type === "INFLUENCED"
+                  ? "#D69E2E"
+                  : "#A0AEC0",
+          selected: isSelected || isFlippedEdge,
         };
       });
 
@@ -206,6 +317,7 @@ export function ContextGraphView({
     internalSelectedNodeId,
     internalSelectedRelId,
     expandedNodeIds,
+    simulationOverlay,
   ]);
 
   const handleNodeClick = useCallback(
@@ -358,6 +470,53 @@ export function ContextGraphView({
 
   return (
     <Box h={height} position="relative">
+      {/* Simulation Overlay Indicator Pill */}
+      {simulationOverlay && (
+        <Flex
+          position="absolute"
+          top={2}
+          left={showLegend ? "216px" : 2}
+          zIndex={12}
+          bg="rgba(12, 25, 42, 0.92)"
+          border="1px solid rgba(56, 189, 248, 0.55)"
+          borderRadius="full"
+          px={3}
+          py={1}
+          align="center"
+          gap={2.5}
+          boxShadow="0 4px 18px rgba(56, 189, 248, 0.18)"
+        >
+          <Box
+            w="7px"
+            h="7px"
+            borderRadius="full"
+            bg="#38bdf8"
+            style={{ boxShadow: "0 0 8px #38bdf8" }}
+          />
+          <Text fontSize="11px" fontWeight="800" color="#38bdf8" letterSpacing="0.04em">
+            SIMULATION MODE (READ-ONLY) · {simulationOverlay.label}
+          </Text>
+          {onExitSimulation && (
+            <button
+              type="button"
+              onClick={onExitSimulation}
+              style={{
+                fontSize: "11px",
+                fontWeight: 700,
+                color: "#e2e8f0",
+                background: "rgba(255,255,255,0.08)",
+                border: "1px solid rgba(255,255,255,0.18)",
+                borderRadius: "999px",
+                padding: "1px 8px",
+                cursor: "pointer",
+              }}
+            >
+              Exit
+            </button>
+          )}
+        </Flex>
+      )}
+
       {/* Legend */}
       {showLegend && (
         <Flex
@@ -449,7 +608,14 @@ export function ContextGraphView({
                   {Object.entries(
                     (selectedElement.data as GraphNode).properties,
                   )
-                    .filter(([key]) => key !== "fast_rp_embedding")
+                    .filter(
+                      ([key, val]) =>
+                        val !== null &&
+                        val !== undefined &&
+                        key !== "fast_rp_embedding" &&
+                        key !== "fastrp_embedding" &&
+                        key !== "reasoning_embedding",
+                    )
                     .map(([key, value]) => (
                     <Box
                       key={key}

@@ -10,6 +10,7 @@ import {
   LuChevronLeft,
   LuChevronRight,
   LuDatabase,
+  LuFlaskConical,
   LuGithub,
   LuGitBranch,
   LuMenu,
@@ -25,12 +26,17 @@ import { useTheme } from "next-themes";
 import { ChatInterface } from "@/components/ChatInterface";
 import { DecisionTracePanel } from "@/components/DecisionTracePanel";
 import { SchemaDrawer } from "@/components/SchemaDrawer";
+import { SimulatorDrawer } from "@/components/SimulatorDrawer";
 import {
   getBackendHealth,
+  type CaseWhatIfInputs,
+  type CaseWhatIfResponse,
+  type ChatSimulationContext,
   type Decision,
   type GraphData,
   type GraphNode,
   type ChatMessage,
+  type SimulationOverlay,
 } from "@/lib/api";
 
 type ConnectionStatus =
@@ -52,6 +58,21 @@ function graphNodeToDecision(node: GraphNode): Decision {
     status: (props.status as string) || "unknown",
     decision_timestamp: props.decision_timestamp as string | undefined,
     timestamp: props.decision_timestamp as string | undefined,
+    made_by: (props.reviewed_by as string | undefined) || (props.made_by as string | undefined),
+    source_system: props.source_system as string | undefined,
+    ai_recommendation: props.ai_recommendation as string | undefined,
+    human_decision: props.human_decision as string | undefined,
+    is_human_override: props.is_human_override as boolean | undefined,
+    reviewed_by: props.reviewed_by as string | undefined,
+    reviewer_role: props.reviewer_role as string | undefined,
+    review_rationale: props.review_rationale as string | undefined,
+    reviewed_at: props.reviewed_at as string | undefined,
+    review_status: props.review_status as string | undefined,
+    real_outcome: props.real_outcome as string | undefined,
+    outcome_status: props.outcome_status as string | undefined,
+    outcome_notes: props.outcome_notes as string | undefined,
+    outcome_recorded_at: props.outcome_recorded_at as string | undefined,
+    outcome_recorded_by: props.outcome_recorded_by as string | undefined,
   };
 }
 
@@ -77,6 +98,18 @@ export default function Home() {
     [],
   );
   const [schemaDrawerOpen, setSchemaDrawerOpen] = useState(false);
+  const [simDrawerOpen, setSimDrawerOpen] = useState(false);
+  const [simMode, setSimMode] = useState<"case" | "policy">("case");
+  const [simDecisionId, setSimDecisionId] = useState<string | null>(null);
+  const [simCaseInputs, setSimCaseInputs] = useState<CaseWhatIfInputs | null>(
+    null,
+  );
+  const [simWhatIfResult, setSimWhatIfResult] =
+    useState<CaseWhatIfResponse | null>(null);
+  const [simulationOverlay, setSimulationOverlay] =
+    useState<SimulationOverlay | null>(null);
+  const [preSimulationGraph, setPreSimulationGraph] =
+    useState<GraphData | null>(null);
   const [connectionStatus, setConnectionStatus] =
     useState<ConnectionStatus>("checking");
   const [checkingConnection, setCheckingConnection] = useState(false);
@@ -108,12 +141,105 @@ export default function Home() {
     return () => window.clearInterval(intervalId);
   }, [checkConnection]);
 
-  const handleDecisionSelect = useCallback((decision: Decision) => {
+  const handleDecisionSelect = useCallback((decision: Decision | null) => {
     setSelectedDecision(decision);
   }, []);
 
+  const handleNewQuery = useCallback(() => {
+    setGraphData(null);
+    setGraphDecisions([]);
+    setSelectedDecision(null);
+    setSimulationOverlay(null);
+    setPreSimulationGraph(null);
+  }, []);
+
+  const handleOpenWhatIf = useCallback(
+    (
+      decisionId: string,
+      inputs?: CaseWhatIfInputs | null,
+      result?: CaseWhatIfResponse | null,
+    ) => {
+      setSimMode("case");
+      setSimDecisionId(decisionId);
+      setSimCaseInputs(inputs || null);
+      setSimWhatIfResult(result || null);
+      setSimDrawerOpen(true);
+    },
+    [],
+  );
+
+  const handleOpenPolicyLab = useCallback(() => {
+    setSimMode("case");
+    setSimDrawerOpen(true);
+  }, []);
+
+  const handleApplySimulationToGraph = useCallback(
+    (simGraph: GraphData | null, overlay: SimulationOverlay | null) => {
+      if (!simulationOverlay && graphData) {
+        setPreSimulationGraph(graphData);
+      }
+      setSimulationOverlay(overlay);
+      if (overlay && simGraph && simGraph.nodes.length > 0) {
+        setGraphData(simGraph);
+        const nextDecisions = simGraph.nodes
+          .filter(
+            (node) =>
+              node.labels.includes("Decision") && !node.properties.isSchemaNode,
+          )
+          .map(graphNodeToDecision);
+        setGraphDecisions(nextDecisions);
+      }
+    },
+    [simulationOverlay, graphData],
+  );
+
+  const handleExitSimulation = useCallback(() => {
+    setSimulationOverlay(null);
+    if (preSimulationGraph) {
+      setGraphData(preSimulationGraph);
+      const restored = preSimulationGraph.nodes
+        .filter(
+          (node) =>
+            node.labels.includes("Decision") && !node.properties.isSchemaNode,
+        )
+        .map(graphNodeToDecision);
+      setGraphDecisions(restored);
+      setPreSimulationGraph(null);
+    }
+  }, [preSimulationGraph]);
+
+  const handleSimulationContext = useCallback(
+    (simCtx: ChatSimulationContext) => {
+      if (simCtx.overlay) {
+        setSimulationOverlay(simCtx.overlay);
+      }
+    },
+    [],
+  );
+
+  const handleFocusSimNode = useCallback(
+    (nodeId: string) => {
+      if (!graphData) return;
+      const found = graphData.nodes.find((n) => n.id === nodeId);
+      if (found && found.labels.includes("Decision")) {
+        setSelectedDecision(graphNodeToDecision(found));
+      }
+    },
+    [graphData],
+  );
+
   const handleGraphUpdate = useCallback((data: GraphData) => {
     setGraphData(data);
+    const nextDecisions = data.nodes
+      .filter(
+        (node) =>
+          node.labels.includes("Decision") && !node.properties.isSchemaNode,
+      )
+      .map(graphNodeToDecision);
+    setGraphDecisions(nextDecisions);
+    setSelectedDecision((prev) =>
+      prev && nextDecisions.some((d) => d.id === prev.id) ? prev : null,
+    );
   }, []);
 
   const handleNodeClick = useCallback((nodeId: string, labels: string[]) => {
@@ -130,6 +256,41 @@ export default function Home() {
   const handleDecisionNodeClick = useCallback((node: GraphNode) => {
     setSelectedDecision(graphNodeToDecision(node));
   }, []);
+
+  const handleDecisionCreated = useCallback((decision: Decision) => {
+    setSelectedDecision(decision);
+    setGraphDecisions((prev) => {
+      const filtered = prev.filter((d) => d.id !== decision.id);
+      return [decision, ...filtered];
+    });
+  }, []);
+
+  const handleDecisionUpdated = useCallback(
+    (updatedDecision: Decision, updatedGraph?: GraphData) => {
+      setSelectedDecision(updatedDecision);
+      setGraphDecisions((prev) =>
+        prev.map((d) => (d.id === updatedDecision.id ? updatedDecision : d)),
+      );
+      if (updatedGraph && updatedGraph.nodes.length > 0) {
+        setGraphData((prev) => {
+          if (!prev) return updatedGraph;
+          const nodeMap = new Map(prev.nodes.map((n) => [n.id, n]));
+          for (const n of updatedGraph.nodes) {
+            nodeMap.set(n.id, n);
+          }
+          const relMap = new Map(prev.relationships.map((r) => [r.id, r]));
+          for (const r of updatedGraph.relationships) {
+            relMap.set(r.id, r);
+          }
+          return {
+            nodes: Array.from(nodeMap.values()),
+            relationships: Array.from(relMap.values()),
+          };
+        });
+      }
+    },
+    [],
+  );
 
   const connectionLabel: Record<ConnectionStatus, string> = {
     checking: "Checking",
@@ -166,6 +327,19 @@ export default function Home() {
         onOpenChange={setSchemaDrawerOpen}
       />
 
+      <SimulatorDrawer
+        open={simDrawerOpen}
+        onOpenChange={setSimDrawerOpen}
+        initialMode={simMode}
+        initialDecisionId={simDecisionId}
+        initialCaseInputs={simCaseInputs}
+        initialWhatIfResult={simWhatIfResult}
+        onApplySimulationToGraph={handleApplySimulationToGraph}
+        onClearSimulationOverlay={handleExitSimulation}
+        onFocusNode={handleFocusSimNode}
+        activeOverlay={simulationOverlay}
+      />
+
       <header className="topbar">
         <div className="topbar-inner">
           <a className="brand" href="/" aria-label="Context Graph home">
@@ -200,6 +374,28 @@ export default function Home() {
           </nav>
 
           <div className="topbar-actions">
+            <button
+              type="button"
+              onClick={handleOpenPolicyLab}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "6px",
+                padding: "6px 12px",
+                borderRadius: "999px",
+                fontSize: "12px",
+                fontWeight: 700,
+                background: simulationOverlay
+                  ? "rgba(56, 189, 248, 0.22)"
+                  : "rgba(56, 189, 248, 0.1)",
+                color: "#38bdf8",
+                border: "1px solid rgba(56, 189, 248, 0.4)",
+                cursor: "pointer",
+              }}
+            >
+              <LuFlaskConical aria-hidden="true" />
+              What-If Explorer
+            </button>
             <button
               type="button"
               className="theme-toggle"
@@ -338,6 +534,10 @@ export default function Home() {
                   onConversationUpdate={setConversationHistory}
                   onDecisionSelect={handleDecisionSelect}
                   onGraphUpdate={handleGraphUpdate}
+                  onNewQuery={handleNewQuery}
+                  onDecisionCreated={handleDecisionCreated}
+                  onSimulationContext={handleSimulationContext}
+                  onOpenWhatIf={handleOpenWhatIf}
                 />
               </div>
             </div>
@@ -395,6 +595,8 @@ export default function Home() {
                   selectedNodeId={selectedDecision?.id}
                   viewMode={graphViewMode}
                   theme={isLightTheme ? "light" : "dark"}
+                  simulationOverlay={simulationOverlay}
+                  onExitSimulation={handleExitSimulation}
                 />
               ) : (
                 <div
@@ -475,6 +677,8 @@ export default function Home() {
                 <DecisionTracePanel
                   decision={selectedDecision}
                   onDecisionSelect={handleDecisionSelect}
+                  onDecisionUpdated={handleDecisionUpdated}
+                  onOpenWhatIf={(id) => handleOpenWhatIf(id)}
                   graphDecisions={graphDecisions}
                 />
               </div>

@@ -10,6 +10,7 @@ from neo4j import GraphDatabase
 from graphdatascience import GraphDataScience, Graph
 
 from .config import config
+from .context_graph_client import convert_neo4j_value
 
 
 class GDSClient:
@@ -531,7 +532,7 @@ class GDSClient:
             {"decision_id": decision_id, "limit": limit},
         )
     
-        similar_decisions = [dict(record) for record in records]
+        similar_decisions = [convert_neo4j_value(dict(record)) for record in records]
 
         return similar_decisions
     
@@ -558,7 +559,7 @@ class GDSClient:
             {"decision_id": decision_id, "example_count": example_count},
         )
     
-        community_info = dict(records[0]) if records else {}
+        community_info = convert_neo4j_value(dict(records[0])) if records else {}
 
         return community_info
     
@@ -594,7 +595,7 @@ class GDSClient:
             {"account_id": account_id, "neighbor_count": neighbor_count},
         )
     
-        fraud_analysis = dict(records[0]) if records else {}
+        fraud_analysis = convert_neo4j_value(dict(records[0])) if records else {}
 
         return fraud_analysis
     
@@ -614,7 +615,7 @@ class GDSClient:
             {"account_id": account_id},
         )
     
-        related_accounts = [dict(record) for record in records]
+        related_accounts = [convert_neo4j_value(dict(record)) for record in records]
 
         return related_accounts
 

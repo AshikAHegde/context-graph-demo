@@ -34,6 +34,23 @@ class Decision(BaseModel):
     context_snapshot: Optional[str] = None  # JSON
     risk_factors: list[str] = Field(default_factory=list)
 
+    # Human-in-the-loop review fields (optional for legacy seeded nodes)
+    ai_recommendation: Optional[str] = None
+    human_decision: Optional[str] = None
+    is_human_override: Optional[bool] = None
+    reviewed_by: Optional[str] = None
+    reviewer_role: Optional[str] = None
+    review_rationale: Optional[str] = None
+    reviewed_at: Optional[datetime] = None
+    review_status: Optional[str] = None
+
+    # Real-world outcome tracking fields (optional for legacy seeded nodes)
+    real_outcome: Optional[str] = None
+    outcome_status: Optional[str] = None
+    outcome_notes: Optional[str] = None
+    outcome_recorded_at: Optional[datetime] = None
+    outcome_recorded_by: Optional[str] = None
+
     # Metadata
     source_system: Optional[str] = None
     session_id: Optional[str] = None
