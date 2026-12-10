@@ -13,6 +13,9 @@ export interface Graph3DNode {
   size?: number;
   selected?: boolean;
   pulsing?: boolean;
+  disabled?: boolean;
+  pruned?: boolean;
+  tibRole?: string;
 }
 
 export interface Graph3DRelationship {
@@ -22,6 +25,8 @@ export interface Graph3DRelationship {
   caption?: string;
   color?: string;
   selected?: boolean;
+  disabled?: boolean;
+  pruned?: boolean;
 }
 
 export interface Graph3DViewProps {
@@ -125,10 +130,18 @@ export function Graph3DView({
           <Line
             key={relationship.id}
             points={[from, to]}
-            color={color}
-            lineWidth={relationship.selected ? 2.5 : 1.75}
+            color={relationship.pruned ? "#475569" : color}
+            lineWidth={relationship.pruned ? 0.9 : relationship.selected ? 2.5 : 1.75}
             transparent
-            opacity={relationship.selected ? 1 : theme === "dark" ? 0.68 : 0.82}
+            opacity={
+              relationship.pruned
+                ? 0.14
+                : relationship.selected
+                  ? 1
+                  : theme === "dark"
+                    ? 0.68
+                    : 0.82
+            }
             onClick={(event: ThreeEvent<MouseEvent>) => {
               event.stopPropagation();
               onRelationshipClick(relationship);
@@ -147,6 +160,7 @@ export function Graph3DView({
             node={node}
             position={position}
             showLabel={showAllLabels || node.selected || hoveredNodeId === node.id}
+            isHovered={hoveredNodeId === node.id}
             onClick={() => onNodeClick(node)}
             onDoubleClick={() => onNodeDoubleClick(node)}
             onHover={() => setHoveredNodeId(node.id)}
@@ -172,6 +186,7 @@ function GraphNodeMesh({
   node,
   position,
   showLabel,
+  isHovered,
   onClick,
   onDoubleClick,
   onHover,
@@ -180,6 +195,7 @@ function GraphNodeMesh({
   node: Graph3DNode;
   position: Position3D;
   showLabel: boolean;
+  isHovered: boolean;
   onClick: () => void;
   onDoubleClick: () => void;
   onHover: () => void;
@@ -220,7 +236,15 @@ function GraphNodeMesh({
         <meshBasicMaterial
           color={color}
           transparent
-          opacity={node.pulsing ? 0.36 : node.selected ? 0.28 : 0.12}
+          opacity={
+            node.pruned
+              ? 0.03
+              : node.pulsing
+                ? 0.36
+                : node.selected
+                  ? 0.28
+                  : 0.12
+          }
           depthWrite={false}
         />
       </mesh>
@@ -229,14 +253,23 @@ function GraphNodeMesh({
         <meshStandardMaterial
           color={color}
           emissive={color}
-          emissiveIntensity={node.selected ? 0.65 : 0.2}
+          emissiveIntensity={node.pruned ? 0.03 : node.selected ? 0.65 : 0.2}
+          transparent={Boolean(node.pruned)}
+          opacity={node.pruned ? 0.22 : 1}
           roughness={0.28}
           metalness={0.12}
         />
       </mesh>
-      {showLabel && node.caption && (
+      {showLabel && node.caption && !node.pruned && (
         <Html center distanceFactor={10} position={[0, scale + 0.12, 0]} zIndexRange={[10, 0]}>
           <span className="graph-3d-label">{node.caption}</span>
+        </Html>
+      )}
+      {node.pruned && showLabel && isHovered && node.caption && (
+        <Html center distanceFactor={10} position={[0, scale + 0.12, 0]} zIndexRange={[10, 0]}>
+          <span className="graph-3d-label" style={{ opacity: 0.6 }}>
+            {node.caption} (pruned)
+          </span>
         </Html>
       )}
     </group>

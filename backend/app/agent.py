@@ -4,17 +4,52 @@ Uses Google Gemini as primary LLM with automatic fallback to xAI Grok.
 """
 
 import asyncio
+import contextvars
 import json
 import re
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Optional
 
 from google.genai import types
 
 from .config import config
+from .context_compressor import context_compressor
 from .context_graph_client import context_graph_client
 from .gds_client import gds_client
 from .llm_fallback import grok_pool, llm_client
 from .vector_client import vector_client
+
+
+@dataclass
+class _TurnTibState:
+    """Per-query read-only accumulator for Topological Information Bottleneck compression."""
+
+    query_text: str
+    query_embedding: Optional[list[float]] = None
+    query_embedding_attempted: bool = False
+    tib_enabled: bool = True
+    tib_beta: float = 0.5
+    max_context_tokens: Optional[int] = None
+    candidate_nodes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    candidate_rels: dict[str, dict[str, Any]] = field(default_factory=dict)
+    node_embeddings: dict[str, dict[str, list[float]]] = field(default_factory=dict)
+    anchor_ids: set[str] = field(default_factory=set)
+    emitted_context_node_ids: set[str] = field(default_factory=set)
+    last_result: Optional[dict[str, Any]] = None
+
+
+_ACTIVE_TIB_STATE: contextvars.ContextVar[Optional[_TurnTibState]] = contextvars.ContextVar(
+    "_active_tib_state", default=None
+)
+
+
+def _compute_query_embedding_safe(text: str) -> Optional[list[float]]:
+    if not text or not text.strip():
+        return None
+    try:
+        return vector_client.generate_embedding(text.strip())
+    except Exception:
+        return None
 
 
 def slim_properties(props: dict) -> dict:
@@ -161,16 +196,222 @@ EMBEDDING_KEYS = {
 
 
 def _strip_graph_data(result: Any) -> Any:
-    """Omit bulky graph_data and embedding vectors when serializing tool output for the LLM."""
+    """Omit bulky UI visualization payloads and embedding vectors when serializing tool output for the LLM."""
     if isinstance(result, list):
         return [_strip_graph_data(item) for item in result]
     if isinstance(result, dict):
         return {
             k: _strip_graph_data(v)
             for k, v in result.items()
-            if k != "graph_data" and k not in EMBEDDING_KEYS
+            if k not in ("graph_data", "tib_overlay", "tib_telemetry") and k not in EMBEDDING_KEYS
         }
     return result
+
+
+def _prune_records_with_tib(
+    records: Any,
+    pruned_domain_ids: set[str],
+    compact_covered: bool = False,
+) -> Any:
+    """Filter redundant/dropped records and strip duplicate prose already in tib_compressed_context."""
+    if not isinstance(records, list):
+        return records
+    kept = [
+        item for item in records
+        if not (
+            pruned_domain_ids
+            and len(records) > 1
+            and isinstance(item, dict)
+            and item.get("id")
+            and str(item["id"]) in pruned_domain_ids
+        )
+    ]
+    if not kept and records:
+        kept = records[:1]
+    if not compact_covered:
+        return kept
+
+    compacted = []
+    for item in kept:
+        if not isinstance(item, dict):
+            compacted.append(item)
+            continue
+        slim_item = {
+            k: v
+            for k, v in item.items()
+            if k not in ("reasoning", "reasoning_summary", "plain_summary", "decision_timestamp", "created_at", "updated_at")
+            and k not in EMBEDDING_KEYS
+            and v not in (None, "", [])
+        }
+        compacted.append(slim_item)
+    return compacted
+
+
+def _apply_tib_for_tool(
+    result_payload: dict[str, Any],
+    *,
+    ids: list[str] | None = None,
+    names: list[str] | None = None,
+    emails: list[str] | None = None,
+    account_numbers: list[str] | None = None,
+    transaction_ids: list[str] | None = None,
+    fallback_entity_id: str | None = None,
+    fallback_depth: int = 2,
+) -> dict[str, Any]:
+    """
+    Acquire multi-hop candidate subgraph, run read-only TIB compression for active turn,
+    and update both graph_data (with kept/pruned overlay annotations) and pruned LLM payload.
+    """
+    state = _ACTIVE_TIB_STATE.get(None)
+    if state is None:
+        if fallback_entity_id:
+            gd = get_graph_data_for_entity(fallback_entity_id, depth=fallback_depth)
+        else:
+            gd = get_graph_data_for_entities(
+                ids=ids,
+                names=names,
+                emails=emails,
+                account_numbers=account_numbers,
+                transaction_ids=transaction_ids,
+            )
+        if gd and gd.get("nodes"):
+            result_payload["graph_data"] = gd
+        return result_payload
+
+    q_ids = list(ids or [])
+    if fallback_entity_id and fallback_entity_id not in q_ids:
+        q_ids.insert(0, fallback_entity_id)
+
+    try:
+        cand_graph_model, node_embs, anchor_eids = context_graph_client.get_candidate_subgraph_for_entities(
+            ids=q_ids or None,
+            names=names,
+            emails=emails,
+            account_numbers=account_numbers,
+            transaction_ids=transaction_ids,
+            depth=max(2, fallback_depth),
+            primary_limit=25,
+            total_limit=100,
+        )
+        formatted = _format_graph_data(cand_graph_model)
+    except Exception:
+        formatted = {"nodes": [], "relationships": []}
+        node_embs = {}
+        anchor_eids = []
+
+    for node in formatted.get("nodes", []):
+        nid = str(node["id"])
+        state.candidate_nodes.setdefault(nid, node)
+    for rel in formatted.get("relationships", []):
+        rid = str(rel["id"])
+        state.candidate_rels.setdefault(rid, rel)
+    state.node_embeddings.update(node_embs)
+    for aid in anchor_eids:
+        state.anchor_ids.add(str(aid))
+    for did in q_ids:
+        if did:
+            state.anchor_ids.add(str(did))
+
+    merged_candidate_graph = {
+        "nodes": list(state.candidate_nodes.values()),
+        "relationships": [
+            r for r in state.candidate_rels.values()
+            if str(r.get("startNodeId")) in state.candidate_nodes
+            and str(r.get("endNodeId")) in state.candidate_nodes
+        ],
+    }
+
+    if not merged_candidate_graph["nodes"]:
+        return result_payload
+
+    if not state.query_embedding_attempted:
+        state.query_embedding_attempted = True
+        state.query_embedding = _compute_query_embedding_safe(state.query_text)
+
+    tib_res = context_compressor.compress_subgraph(
+        graph_data=merged_candidate_graph,
+        query_text=state.query_text,
+        query_embedding=state.query_embedding,
+        node_embeddings=state.node_embeddings,
+        anchor_ids=list(state.anchor_ids),
+        beta=state.tib_beta,
+        max_context_tokens=state.max_context_tokens,
+        tib_enabled=state.tib_enabled,
+    )
+    state.last_result = tib_res
+
+    result_payload["graph_data"] = tib_res["candidate_graph"]
+    result_payload["tib_overlay"] = tib_res["tib_overlay"]
+    result_payload["tib_telemetry"] = tib_res["telemetry"]
+
+    if state.tib_enabled:
+        node_scores = tib_res["tib_overlay"].get("node_scores") or {}
+        pruned_domain_ids = {
+            str(info.get("domain_id") or info.get("id"))
+            for info in node_scores.values()
+            if info.get("status") == "pruned"
+        }
+        for key in (
+            "decisions",
+            "similar_decisions",
+            "precedents",
+            "matching_policies",
+            "policies",
+            "related_accounts",
+        ):
+            if key in result_payload:
+                result_payload[key] = _prune_records_with_tib(
+                    result_payload[key],
+                    pruned_domain_ids,
+                    compact_covered=True,
+                )
+
+        # Serialize only newly added kept/bridge nodes so multi-tool turns avoid repeating prior lines
+        from .context_compressor import serialize_edge_for_prompt, serialize_node_for_prompt
+
+        kept_nodes = tib_res["compressed_graph"].get("nodes") or []
+        new_nodes = [n for n in kept_nodes if str(n["id"]) not in state.emitted_context_node_ids]
+        if new_nodes:
+            new_ids = {str(n["id"]) for n in new_nodes}
+            captions = {str(k): str(v.get("caption") or k) for k, v in node_scores.items()}
+            lines = [serialize_node_for_prompt(n) for n in new_nodes]
+            new_edges = [
+                e for e in (tib_res["compressed_graph"].get("relationships") or [])
+                if str(e.get("startNodeId")) in new_ids or str(e.get("endNodeId")) in new_ids
+            ]
+            if new_edges:
+                lines.append("Relationships:")
+                for e in new_edges:
+                    lines.append("  " + serialize_edge_for_prompt(e, captions))
+            state.emitted_context_node_ids.update(new_ids)
+            result_payload["tib_compressed_context"] = "\n".join(lines)
+        else:
+            result_payload["tib_compressed_context"] = (
+                "All kept sufficient subgraph nodes were already supplied in earlier tool context."
+            )
+
+        result_payload["tib_compression_stats"] = {
+            "mode": "compressed",
+            "beta": tib_res["telemetry"]["beta"],
+            "raw_tokens": tib_res["telemetry"]["raw_tokens"],
+            "compressed_tokens": tib_res["telemetry"]["compressed_tokens"],
+            "token_reduction_pct": tib_res["telemetry"]["token_reduction_pct"],
+            "kept_nodes": tib_res["telemetry"]["kept_node_count"],
+            "pruned_nodes": tib_res["telemetry"]["pruned_node_count"],
+        }
+    else:
+        result_payload["tib_raw_context"] = tib_res["raw_context_text"]
+        result_payload["tib_compression_stats"] = {
+            "mode": "uncompressed_baseline",
+            "beta": tib_res["telemetry"]["beta"],
+            "raw_tokens": tib_res["telemetry"]["raw_tokens"],
+            "compressed_tokens": tib_res["telemetry"]["compressed_tokens"],
+            "token_reduction_pct": 0.0,
+            "kept_nodes": tib_res["telemetry"]["raw_node_count"],
+            "pruned_nodes": 0,
+        }
+
+    return result_payload
 
 
 def _infer_ai_recommendation(text: str) -> str | None:
@@ -674,12 +915,12 @@ def _execute_tool_sync(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 query=args["query"], limit=args.get("limit", 10)
             )
             customer_ids = [str(c["id"]) for c in results if c.get("id")]
-            graph_data = (
-                get_graph_data_for_entities(ids=customer_ids)
-                if customer_ids
-                else {"nodes": [], "relationships": []}
-            )
-            return {"customers": results, "graph_data": graph_data}
+            payload: dict[str, Any] = {"customers": results}
+            if customer_ids:
+                _apply_tib_for_tool(payload, ids=customer_ids)
+            if "graph_data" not in payload:
+                payload["graph_data"] = {"nodes": [], "relationships": []}
+            return payload
 
         elif name == "get_customer_decisions":
             results = context_graph_client.get_customer_decisions(
@@ -687,15 +928,28 @@ def _execute_tool_sync(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 decision_type=args.get("decision_type"),
                 limit=args.get("limit", 20),
             )
-            graph_data = get_graph_data_for_entity(args["customer_id"], depth=2)
-            return {"decisions": results, "graph_data": graph_data}
+            payload = {"decisions": results}
+            _apply_tib_for_tool(
+                payload,
+                ids=[str(args["customer_id"])],
+                fallback_entity_id=str(args["customer_id"]),
+                fallback_depth=2,
+            )
+            return payload
 
         elif name == "find_similar_decisions":
             decision_id = args["decision_id"]
             limit = int(args.get("limit", 10))
             similar_decisions = gds_client.find_similar_decisions(decision_id, limit=limit)
-            graph_data = get_graph_data_for_entity(decision_id, depth=2)
-            return {"similar_decisions": similar_decisions, "graph_data": graph_data}
+            sim_ids = [str(d["id"]) for d in similar_decisions[:5] if isinstance(d, dict) and d.get("id")]
+            payload = {"similar_decisions": similar_decisions}
+            _apply_tib_for_tool(
+                payload,
+                ids=[decision_id, *sim_ids],
+                fallback_entity_id=decision_id,
+                fallback_depth=2,
+            )
+            return payload
 
         elif name == "find_precedents":
             results = vector_client.find_precedents_hybrid(
@@ -704,14 +958,14 @@ def _execute_tool_sync(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 limit=args.get("limit", 5),
             )
             precedent_ids = [
-                str(r["id"]) for r in results[:3] if isinstance(r, dict) and r.get("id")
+                str(r["id"]) for r in results[:5] if isinstance(r, dict) and r.get("id")
             ]
-            graph_data = (
-                get_graph_data_for_entities(ids=precedent_ids)
-                if precedent_ids
-                else None
-            )
-            return {"precedents": results, "graph_data": graph_data}
+            payload = {"precedents": results}
+            if precedent_ids:
+                _apply_tib_for_tool(payload, ids=precedent_ids)
+            if "graph_data" not in payload:
+                payload["graph_data"] = None
+            return payload
 
         elif name == "get_causal_chain":
             results = context_graph_client.get_causal_chain(
@@ -719,8 +973,14 @@ def _execute_tool_sync(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 direction=args.get("direction", "both"),
                 depth=args.get("depth", 3),
             )
-            graph_data = get_graph_data_for_entity(args["decision_id"], depth=3)
-            return {"causal_chain": results, "graph_data": graph_data}
+            payload = {"causal_chain": results}
+            _apply_tib_for_tool(
+                payload,
+                ids=[str(args["decision_id"])],
+                fallback_entity_id=str(args["decision_id"]),
+                fallback_depth=3,
+            )
+            return payload
 
         elif name == "record_decision":
             reasoning_embedding = None
@@ -752,11 +1012,10 @@ def _execute_tool_sync(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 account_id=account_id,
                 neighbor_count=neighbor_count,
             )
-            graph_data = (
-                get_graph_data_for_entity(account_id, depth=2) if account_id else None
-            )
-            if isinstance(results, dict) and graph_data and graph_data.get("nodes"):
-                return {**results, "graph_data": graph_data}
+            if isinstance(results, dict) and account_id:
+                payload = {**results}
+                _apply_tib_for_tool(payload, ids=[account_id], fallback_entity_id=account_id, fallback_depth=2)
+                return payload
             return results
 
         elif name == "find_decision_community":
@@ -765,19 +1024,20 @@ def _execute_tool_sync(name: str, args: dict[str, Any]) -> dict[str, Any]:
             results = gds_client.get_decision_community(
                 decision_id=decision_id, example_count=example_count
             )
-            graph_data = get_graph_data_for_entity(decision_id, depth=2)
-            return {"community_decisions": results, "graph_data": graph_data}
+            payload = {"community_decisions": results}
+            _apply_tib_for_tool(payload, ids=[decision_id], fallback_entity_id=decision_id, fallback_depth=2)
+            return payload
 
         elif name == "find_accounts_with_high_shared_transaction_volume":
             account_id = args.get("account_id")
             results = gds_client.find_accounts_with_high_shared_transaction_volume(
                 account_id=account_id
             )
-            graph_data = (
-                get_graph_data_for_entity(account_id, depth=2) if account_id else None
-            )
-            if graph_data and graph_data.get("nodes"):
-                return {"related_accounts": results, "graph_data": graph_data}
+            if account_id:
+                payload = {"related_accounts": results}
+                _apply_tib_for_tool(payload, ids=[account_id], fallback_entity_id=account_id, fallback_depth=2)
+                if payload.get("graph_data") and payload["graph_data"].get("nodes"):
+                    return payload
             return results
 
         elif name == "get_policy":
@@ -802,41 +1062,67 @@ def _execute_tool_sync(name: str, args: dict[str, Any]) -> dict[str, Any]:
                         for sp in scored_policies
                     ]
                     policy_ids = [str(p["id"]) for p in matched[:5] if p.get("id")]
-                    graph_data = (
-                        get_graph_data_for_entities(ids=policy_ids) if policy_ids else None
-                    )
-                    return {
+                    payload = {
                         "matching_policies": matched,
                         "search_terms": search_words,
                         "total_matches": len(scored_policies),
-                        **({"graph_data": graph_data} if graph_data and graph_data.get("nodes") else {}),
                     }
+                    if policy_ids:
+                        _apply_tib_for_tool(payload, ids=policy_ids)
+                    return payload
                 else:
                     policy_ids = [str(p["id"]) for p in policies[:5] if p.get("id")]
-                    graph_data = (
-                        get_graph_data_for_entities(ids=policy_ids) if policy_ids else None
-                    )
-                    return {
+                    payload = {
                         "matching_policies": [],
                         "search_terms": search_words,
                         "total_matches": 0,
                         "all_policies_in_category": policies,
                         "note": f"No policies matched '{args['policy_name']}'. Showing all policies in category.",
-                        **({"graph_data": graph_data} if graph_data and graph_data.get("nodes") else {}),
                     }
+                    if policy_ids:
+                        _apply_tib_for_tool(payload, ids=policy_ids)
+                    return payload
             policy_ids = [str(p["id"]) for p in policies[:5] if p.get("id")]
-            graph_data = (
-                get_graph_data_for_entities(ids=policy_ids) if policy_ids else None
-            )
-            if graph_data and graph_data.get("nodes"):
-                return {"policies": policies, "graph_data": graph_data}
+            payload = {"policies": policies}
+            if policy_ids:
+                _apply_tib_for_tool(payload, ids=policy_ids)
+            if payload.get("graph_data") and payload["graph_data"].get("nodes"):
+                return payload
             return policies
 
         elif name == "execute_cypher":
             rows = context_graph_client.execute_cypher(cypher=args["cypher"])
-            graph_data = _extract_graph_from_cypher_rows(rows)
-            if graph_data:
-                return {"rows": rows, "graph_data": graph_data}
+            if isinstance(rows, list) and rows:
+                tib_state = _ACTIVE_TIB_STATE.get(None)
+                if tib_state is not None:
+                    c_ids: list[str] = []
+                    c_names: list[str] = []
+                    for r in rows[:25]:
+                        if isinstance(r, dict):
+                            for k, v in r.items():
+                                if isinstance(v, dict):
+                                    if v.get("id"):
+                                        c_ids.append(str(v["id"]))
+                                    if v.get("name"):
+                                        c_names.append(str(v["name"]))
+                                elif isinstance(v, str) and v.strip():
+                                    kl = k.lower().split(".")[-1]
+                                    if kl in ("id", "customer_id", "person_id", "decision_id", "account_id", "policy_id"):
+                                        c_ids.append(v)
+                                    elif kl in ("name", "customer_name", "person_name", "policy_name"):
+                                        c_names.append(v)
+                    if c_ids or c_names:
+                        payload = {"rows": rows}
+                        _apply_tib_for_tool(
+                            payload,
+                            ids=list(dict.fromkeys(c_ids)) or None,
+                            names=list(dict.fromkeys(c_names)) or None,
+                        )
+                        if payload.get("graph_data") and payload["graph_data"].get("nodes"):
+                            return payload
+                graph_data = _extract_graph_from_cypher_rows(rows)
+                if graph_data:
+                    return {"rows": rows, "graph_data": graph_data}
             return rows
 
         elif name == "get_schema":
@@ -937,7 +1223,11 @@ AVAILABLE_TOOLS = [
 ]
 
 
-def get_agent_context() -> dict[str, Any]:
+def get_agent_context(
+    tib_enabled: bool = True,
+    tib_beta: float = 0.5,
+    max_context_tokens: Optional[int] = None,
+) -> dict[str, Any]:
     """Get agent context information for transparency/debugging."""
     return {
         "system_prompt": CONTEXT_GRAPH_SYSTEM_PROMPT,
@@ -949,6 +1239,11 @@ def get_agent_context() -> dict[str, Any]:
             else None
         ),
         "available_tools": AVAILABLE_TOOLS,
+        "tib_config": {
+            "enabled": tib_enabled,
+            "beta": round(float(tib_beta), 3),
+            "max_context_tokens": max_context_tokens,
+        },
     }
 
 
@@ -970,20 +1265,36 @@ class ContextGraphAgent:
         pass
 
     async def query(
-        self, message: str, conversation_history: list[dict[str, str]] | None = None
+        self,
+        message: str,
+        conversation_history: list[dict[str, str]] | None = None,
+        tib_enabled: bool = True,
+        tib_beta: float = 0.5,
+        max_context_tokens: int | None = None,
     ) -> dict[str, Any]:
         """Send a query to the agent and get the response with automatic provider fallback."""
         text_parts: list[str] = []
         tool_calls: list[dict[str, Any]] = []
         decisions_made: list[str] = []
+        tib_telemetry: Optional[dict[str, Any]] = None
 
-        async for event in self.query_stream(message, conversation_history):
+        async for event in self.query_stream(
+            message,
+            conversation_history,
+            tib_enabled=tib_enabled,
+            tib_beta=tib_beta,
+            max_context_tokens=max_context_tokens,
+        ):
             event_type = event.get("type")
             if event_type == "text" and event.get("content"):
                 text_parts.append(event["content"])
+            elif event_type == "tib_telemetry" and event.get("telemetry"):
+                tib_telemetry = event["telemetry"]
             elif event_type == "done":
                 tool_calls = event.get("tool_calls", [])
                 decisions_made = event.get("decisions_made", [])
+                if event.get("tib_telemetry"):
+                    tib_telemetry = event["tib_telemetry"]
 
         response_text = (
             "\n".join(text_parts)
@@ -994,13 +1305,26 @@ class ContextGraphAgent:
             "response": response_text,
             "tool_calls": tool_calls,
             "decisions_made": decisions_made,
+            "tib_telemetry": tib_telemetry,
         }
 
     async def query_stream(
-        self, message: str, conversation_history: list[dict[str, str]] | None = None
+        self,
+        message: str,
+        conversation_history: list[dict[str, str]] | None = None,
+        tib_enabled: bool = True,
+        tib_beta: float = 0.5,
+        max_context_tokens: int | None = None,
     ):
         """Send a query to the agent and stream the response with Gemini -> Grok fallback."""
-        yield {"type": "agent_context", "context": get_agent_context()}
+        yield {
+            "type": "agent_context",
+            "context": get_agent_context(
+                tib_enabled=tib_enabled,
+                tib_beta=tib_beta,
+                max_context_tokens=max_context_tokens,
+            ),
+        }
 
         messages: list[dict[str, Any]] = []
         if conversation_history:
@@ -1018,83 +1342,113 @@ class ContextGraphAgent:
         notified_fallback = False
         max_iterations = 10
 
-        for _ in range(max_iterations):
-            llm_resp = await asyncio.to_thread(
-                llm_client.chat_completion,
-                messages=messages,
-                system_prompt=CONTEXT_GRAPH_SYSTEM_PROMPT,
-                tool_declarations=TOOL_DECLARATIONS,
-                temperature=0.7,
-            )
-            active_provider = llm_resp.provider
-            active_model = llm_resp.model
+        tib_state = _TurnTibState(
+            query_text=message,
+            tib_enabled=bool(tib_enabled),
+            tib_beta=max(0.0, float(tib_beta)),
+            max_context_tokens=max_context_tokens,
+        )
+        tib_token = _ACTIVE_TIB_STATE.set(tib_state)
 
-            if active_provider != "gemini" and not notified_fallback:
-                notified_fallback = True
-                yield {
-                    "type": "provider_fallback",
-                    "from": "gemini",
-                    "to": active_provider,
-                    "model": active_model,
-                }
+        try:
+            for _ in range(max_iterations):
+                llm_resp = await asyncio.to_thread(
+                    llm_client.chat_completion,
+                    messages=messages,
+                    system_prompt=CONTEXT_GRAPH_SYSTEM_PROMPT,
+                    tool_declarations=TOOL_DECLARATIONS,
+                    temperature=0.7,
+                )
+                active_provider = llm_resp.provider
+                active_model = llm_resp.model
 
-            if llm_resp.text:
-                text_chunks.append(llm_resp.text)
-                yield {"type": "text", "content": llm_resp.text}
-
-            if not llm_resp.tool_calls:
-                break
-
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": llm_resp.text,
-                    "tool_calls": llm_resp.tool_calls,
-                    "raw_gemini_content": llm_resp.raw_gemini_content,
-                }
-            )
-
-            tool_results_payload: list[dict[str, Any]] = []
-            for tc in llm_resp.tool_calls:
-                tool_name = tc.name
-                tool_args = tc.arguments
-                tool_call = {"name": tool_name, "input": tool_args}
-                tool_calls.append(tool_call)
-
-                yield {"type": "tool_use", **tool_call}
-
-                result = await execute_tool(tool_name, tool_args)
-                if isinstance(result, dict) and result.get("simulation_context"):
+                if active_provider != "gemini" and not notified_fallback:
+                    notified_fallback = True
                     yield {
-                        "type": "simulation_context",
-                        "simulation_context": result["simulation_context"],
+                        "type": "provider_fallback",
+                        "from": "gemini",
+                        "to": active_provider,
+                        "model": active_model,
                     }
-                stripped_result = _strip_graph_data(result)
-                tool_records.append(
-                    {"name": tool_name, "input": tool_args, "output": stripped_result}
-                )
-                result_str = json.dumps(stripped_result, indent=2, default=str)
 
-                yield {
-                    "type": "tool_result",
-                    "name": tool_name,
-                    "output": result,
-                }
+                if llm_resp.text:
+                    text_chunks.append(llm_resp.text)
+                    yield {"type": "text", "content": llm_resp.text}
 
-                tool_results_payload.append(
+                if not llm_resp.tool_calls:
+                    break
+
+                messages.append(
                     {
-                        "id": tc.id,
-                        "name": tool_name,
-                        "content": result_str,
+                        "role": "assistant",
+                        "content": llm_resp.text,
+                        "tool_calls": llm_resp.tool_calls,
+                        "raw_gemini_content": llm_resp.raw_gemini_content,
                     }
                 )
 
-            messages.append({"role": "tool_results", "results": tool_results_payload})
+                tool_results_payload: list[dict[str, Any]] = []
+                for tc in llm_resp.tool_calls:
+                    tool_name = tc.name
+                    tool_args = tc.arguments
+                    tool_call = {"name": tool_name, "input": tool_args}
+                    tool_calls.append(tool_call)
+
+                    yield {"type": "tool_use", **tool_call}
+
+                    result = await execute_tool(tool_name, tool_args)
+                    if isinstance(result, dict) and result.get("simulation_context"):
+                        yield {
+                            "type": "simulation_context",
+                            "simulation_context": result["simulation_context"],
+                        }
+                    if isinstance(result, dict) and result.get("tib_telemetry"):
+                        yield {
+                            "type": "tib_telemetry",
+                            "telemetry": result["tib_telemetry"],
+                            "overlay": result.get("tib_overlay"),
+                        }
+                    stripped_result = _strip_graph_data(result)
+                    tool_records.append(
+                        {"name": tool_name, "input": tool_args, "output": stripped_result}
+                    )
+                    result_str = json.dumps(stripped_result, indent=2, default=str)
+
+                    yield {
+                        "type": "tool_result",
+                        "name": tool_name,
+                        "output": result,
+                    }
+
+                    tool_results_payload.append(
+                        {
+                            "id": tc.id,
+                            "name": tool_name,
+                            "content": result_str,
+                        }
+                    )
+
+                messages.append({"role": "tool_results", "results": tool_results_payload})
+        finally:
+            _ACTIVE_TIB_STATE.reset(tib_token)
 
         full_text = "\n\n".join(text_chunks)
         review_context = _extract_review_context(message, full_text, tool_records)
         if review_context:
             yield {"type": "review_context", "review_context": review_context}
+
+        final_telemetry = (
+            tib_state.last_result.get("telemetry") if tib_state.last_result else None
+        )
+        final_overlay = (
+            tib_state.last_result.get("tib_overlay") if tib_state.last_result else None
+        )
+        if final_telemetry:
+            yield {
+                "type": "tib_telemetry",
+                "telemetry": final_telemetry,
+                "overlay": final_overlay,
+            }
 
         yield {
             "type": "done",
@@ -1102,4 +1456,6 @@ class ContextGraphAgent:
             "decisions_made": decisions_made,
             "provider": active_provider,
             "model": active_model,
+            "tib_telemetry": final_telemetry,
+            "tib_overlay": final_overlay,
         }

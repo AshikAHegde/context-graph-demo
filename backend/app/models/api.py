@@ -21,6 +21,9 @@ class ChatRequest(BaseModel):
     message: str
     session_id: Optional[str] = None
     conversation_history: list[ConversationMessage] = Field(default_factory=list)
+    tib_enabled: bool = True
+    tib_beta: float = Field(default=0.5, ge=0.0, le=5.0)
+    max_context_tokens: Optional[int] = Field(default=None, ge=50, le=32000)
 
 
 class ToolCall(BaseModel):
@@ -38,6 +41,7 @@ class ChatResponse(BaseModel):
     session_id: str
     tool_calls: list[ToolCall] = Field(default_factory=list)
     decisions_made: list[str] = Field(default_factory=list)  # Decision IDs
+    tib_telemetry: Optional[dict[str, Any]] = None
 
 
 class DecisionRequest(BaseModel):
@@ -260,3 +264,15 @@ class AuditPdfExportRequest(BaseModel):
     decision_id: Optional[str] = None
     live_evaluation: Optional[LiveAuditEvaluationPayload] = None
     graph_image_base64: Optional[str] = None
+
+
+class TibPreviewRequest(BaseModel):
+    """Request to preview Topological Information Bottleneck compression on a subgraph."""
+
+    query: str
+    entity_id: Optional[str] = None
+    depth: int = Field(default=2, ge=1, le=3)
+    limit: int = Field(default=100, ge=10, le=200)
+    tib_enabled: bool = True
+    tib_beta: float = Field(default=0.5, ge=0.0, le=5.0)
+    max_context_tokens: Optional[int] = Field(default=None, ge=50, le=32000)

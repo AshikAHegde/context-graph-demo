@@ -17,6 +17,7 @@ import type {
   GraphNode,
   GraphRelationship,
   SimulationOverlay,
+  TibOverlay,
 } from "@/lib/api";
 import { expandNode, getRelationshipsBetween } from "@/lib/api";
 import dynamic from "next/dynamic";
@@ -98,6 +99,8 @@ interface ContextGraphViewProps {
   showLegend?: boolean;
   simulationOverlay?: SimulationOverlay | null;
   onExitSimulation?: () => void;
+  tibOverlay?: TibOverlay | null;
+  showPrunedNodes?: boolean;
 }
 
 function getNodeCaption(node: GraphNode): string {
@@ -186,6 +189,8 @@ export function ContextGraphView({
   showLegend = true,
   simulationOverlay = null,
   onExitSimulation,
+  tibOverlay = null,
+  showPrunedNodes = true,
 }: ContextGraphViewProps) {
   const [selectedElement, setSelectedElement] =
     useState<SelectedElement | null>(null);
@@ -243,7 +248,7 @@ export function ContextGraphView({
     }
   }, [internalGraphData, onDecisionNodesChange]);
 
-  // Transform graph data to NVL format (with optional Read-Only Simulation overlays)
+  // Transform graph data to NVL/3D format (with Read-Only Simulation & TIB Pruned-Node overlays)
   const nvlData = useMemo(() => {
     if (!internalGraphData) return { nodes: [], relationships: [] };
 
@@ -251,7 +256,21 @@ export function ContextGraphView({
     const flippedDecisions = simulationOverlay?.flipped_decision_states || {};
     const flippedEdges = new Set(simulationOverlay?.flipped_edge_ids || []);
 
-    const nodes: NvlNode[] = internalGraphData.nodes.map((node) => {
+    const tibEnabled = Boolean(tibOverlay?.enabled);
+    const prunedNodeSet = new Set(tibOverlay?.pruned_node_ids || []);
+    const bridgeNodeSet = new Set(tibOverlay?.bridge_node_ids || []);
+    const prunedEdgeSet = new Set(tibOverlay?.pruned_edge_ids || []);
+    const nodeScores = tibOverlay?.node_scores || {};
+
+    const visibleSourceNodes =
+      tibEnabled && !showPrunedNodes
+        ? internalGraphData.nodes.filter(
+            (n) => !prunedNodeSet.has(n.id) && n.properties?.tib_status !== "pruned",
+          )
+        : internalGraphData.nodes;
+    const visibleNodeIds = new Set(visibleSourceNodes.map((n) => n.id));
+
+    const nodes: NvlNode[] = visibleSourceNodes.map((node) => {
       const primaryLabel = node.labels[0] || "Unknown";
       const isExpanded = expandedNodeIds.has(node.id);
       let caption = getNodeCaption(node);
@@ -259,6 +278,17 @@ export function ContextGraphView({
 
       const flipState = flippedDecisions[node.id];
       const isModPolicy = modifiedPolicies.has(node.id);
+      const tibScore = nodeScores[node.id];
+      const isPruned =
+        tibEnabled &&
+        (prunedNodeSet.has(node.id) ||
+          node.properties?.tib_status === "pruned" ||
+          tibScore?.status === "pruned");
+      const isBridge =
+        tibEnabled &&
+        (bridgeNodeSet.has(node.id) ||
+          node.properties?.tib_role === "bridge" ||
+          tibScore?.role === "bridge");
 
       let color = isSelected
         ? "#E53E3E"
@@ -279,6 +309,14 @@ export function ContextGraphView({
         size = (NODE_SIZES[primaryLabel] || 25) * 1.4;
         caption = `${flipState.original} → ${flipState.simulated}`;
         pulsing = true;
+      } else if (isPruned) {
+        color = isSelected ? "#f59e0b" : "#475569";
+        size = (NODE_SIZES[primaryLabel] || 20) * 0.72;
+        caption = `${caption} [Pruned]`;
+      } else if (isBridge) {
+        color = isSelected ? "#E53E3E" : "#f59e0b";
+        size = (NODE_SIZES[primaryLabel] || 22) * 1.12;
+        caption = `${caption} [Bridge]`;
       }
 
       return {
@@ -288,13 +326,25 @@ export function ContextGraphView({
         size,
         selected: isSelected || isModPolicy || Boolean(flipState),
         pulsing,
+        disabled: isPruned,
+        pruned: isPruned,
+        tibRole: tibScore?.role || (node.properties?.tib_role as string | undefined),
       };
     });
 
-    const relationships: NvlRelationship[] =
-      internalGraphData.relationships.map((rel) => {
+    const relationships: NvlRelationship[] = internalGraphData.relationships
+      .filter(
+        (rel) =>
+          visibleNodeIds.has(rel.startNodeId) && visibleNodeIds.has(rel.endNodeId),
+      )
+      .map((rel) => {
         const isSelected = internalSelectedRelId === rel.id;
         const isFlippedEdge = flippedEdges.has(rel.id);
+        const isPrunedRel =
+          tibEnabled &&
+          (prunedEdgeSet.has(rel.id) ||
+            prunedNodeSet.has(rel.startNodeId) ||
+            prunedNodeSet.has(rel.endNodeId));
         return {
           id: rel.id,
           from: rel.startNodeId,
@@ -302,14 +352,18 @@ export function ContextGraphView({
           caption: isFlippedEdge ? `${rel.type} (FLIPPED)` : rel.type,
           color: isFlippedEdge
             ? "#38bdf8"
-            : isSelected
-              ? "#E53E3E"
-              : rel.type === "CAUSED"
+            : isPrunedRel
+              ? "#334155"
+              : isSelected
                 ? "#E53E3E"
-                : rel.type === "INFLUENCED"
-                  ? "#D69E2E"
-                  : "#A0AEC0",
+                : rel.type === "CAUSED"
+                  ? "#E53E3E"
+                  : rel.type === "INFLUENCED"
+                    ? "#D69E2E"
+                    : "#A0AEC0",
           selected: isSelected || isFlippedEdge,
+          disabled: isPrunedRel,
+          pruned: isPrunedRel,
         };
       });
 
@@ -320,6 +374,8 @@ export function ContextGraphView({
     internalSelectedRelId,
     expandedNodeIds,
     simulationOverlay,
+    tibOverlay,
+    showPrunedNodes,
   ]);
 
   const handleNodeClick = useCallback(
@@ -602,6 +658,63 @@ export function ContextGraphView({
                   ))}
                 </Flex>
               </HStack>
+              {Boolean(
+                tibOverlay?.node_scores?.[(selectedElement.data as GraphNode).id] ||
+                  (selectedElement.data as GraphNode).properties?.tib_status,
+              ) && (() => {
+                const gn = selectedElement.data as GraphNode;
+                const sc = tibOverlay?.node_scores?.[gn.id];
+                const status = String(sc?.status || gn.properties?.tib_status || "kept");
+                const role = String(sc?.role || gn.properties?.tib_role || status);
+                const relScore = sc?.relevance_score ?? (gn.properties?.tib_relevance as number | undefined);
+                const mgScore = sc?.marginal_gain ?? (gn.properties?.tib_marginal_gain as number | undefined);
+                const tokCost = sc?.token_cost ?? (gn.properties?.tib_token_cost as number | undefined);
+                const reason = String(sc?.reason || gn.properties?.tib_reason || "");
+                return (
+                  <Box
+                    p={2}
+                    borderRadius="md"
+                    borderWidth="1px"
+                    borderColor={
+                      status === "pruned"
+                        ? "rgba(251, 113, 133, 0.35)"
+                        : status === "bridge"
+                          ? "rgba(245, 158, 11, 0.4)"
+                          : "rgba(196, 242, 107, 0.35)"
+                    }
+                    bg={
+                      status === "pruned"
+                        ? "rgba(251, 113, 133, 0.08)"
+                        : status === "bridge"
+                          ? "rgba(245, 158, 11, 0.08)"
+                          : "rgba(196, 242, 107, 0.08)"
+                    }
+                  >
+                    <Flex justify="space-between" align="center" mb={1}>
+                      <Text fontSize="2xs" fontWeight="700" textTransform="uppercase" letterSpacing="wider">
+                        TIB Pruning Decision
+                      </Text>
+                      <Badge
+                        size="xs"
+                        colorPalette={status === "pruned" ? "red" : status === "bridge" ? "orange" : "green"}
+                        variant="solid"
+                      >
+                        {role.toUpperCase()}
+                      </Badge>
+                    </Flex>
+                    <Text fontSize="2xs" color="fg.muted">
+                      {relScore !== undefined ? `Rel: ${Number(relScore).toFixed(2)}` : ""}
+                      {mgScore !== undefined ? ` · ΔI: ${Number(mgScore).toFixed(2)}` : ""}
+                      {tokCost !== undefined ? ` · ${tokCost} tok` : ""}
+                    </Text>
+                    {reason && (
+                      <Text fontSize="2xs" color="fg.default" mt={1}>
+                        {reason}
+                      </Text>
+                    )}
+                  </Box>
+                );
+              })()}
               <Box>
                 <Text fontSize="xs" fontWeight="semibold" color="fg.muted" mb={1.5}>
                   Properties:
@@ -614,6 +727,7 @@ export function ContextGraphView({
                       ([key, val]) =>
                         val !== null &&
                         val !== undefined &&
+                        !key.startsWith("tib_") &&
                         key !== "fast_rp_embedding" &&
                         key !== "fastrp_embedding" &&
                         key !== "reasoning_embedding",
@@ -853,12 +967,16 @@ interface InlineGraphProps {
   graphData: GraphData;
   height?: string;
   onNodeClick?: (nodeId: string, labels: string[]) => void;
+  tibOverlay?: TibOverlay | null;
+  showPrunedNodes?: boolean;
 }
 
 export function InlineGraph({
   graphData,
   height = "200px",
   onNodeClick,
+  tibOverlay = null,
+  showPrunedNodes = true,
 }: InlineGraphProps) {
   return (
     <Box
@@ -874,6 +992,8 @@ export function InlineGraph({
         onNodeClick={onNodeClick}
         showLegend={false}
         height={height}
+        tibOverlay={tibOverlay}
+        showPrunedNodes={showPrunedNodes}
       />
     </Box>
   );

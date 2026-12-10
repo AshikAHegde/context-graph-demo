@@ -147,6 +147,91 @@ export interface ChatResponse {
     output?: unknown;
   }>;
   decisions_made: string[];
+  tib_telemetry?: TibTelemetry | null;
+}
+
+export interface TibNodeScore {
+  id: string;
+  domain_id: string;
+  label: string;
+  caption: string;
+  status: "kept" | "bridge" | "pruned";
+  role: string;
+  relevance_score: number;
+  marginal_gain: number;
+  redundancy_score: number;
+  token_cost: number;
+  hop_distance: number;
+  reason_code: string;
+  reason: string;
+}
+
+export interface TibTelemetry {
+  tib_enabled: boolean;
+  beta: number;
+  max_context_tokens?: number | null;
+  raw_node_count: number;
+  kept_node_count: number;
+  bridge_node_count: number;
+  pruned_node_count: number;
+  raw_edge_count: number;
+  kept_edge_count: number;
+  pruned_edge_count: number;
+  raw_tokens: number;
+  compressed_tokens: number;
+  tokens_saved: number;
+  token_reduction_pct: number;
+  objective_score: number;
+  mutual_information_score: number;
+  connectivity_preserved: boolean;
+  anchor_reachability_pct: number;
+  kept_components: number;
+  compression_latency_ms: number;
+  kept_nodes: TibNodeScore[];
+  pruned_nodes: TibNodeScore[];
+}
+
+export interface TibOverlay {
+  enabled: boolean;
+  beta: number;
+  raw_node_count: number;
+  kept_node_count: number;
+  pruned_node_count: number;
+  token_reduction_pct: number;
+  kept_node_ids: string[];
+  bridge_node_ids: string[];
+  pruned_node_ids: string[];
+  pruned_edge_ids: string[];
+  node_scores: Record<string, TibNodeScore>;
+}
+
+export interface TibPreviewResponse {
+  read_only: boolean;
+  anchors_resolved: string[];
+  telemetry: TibTelemetry;
+  overlay: TibOverlay;
+  candidate_graph: GraphData;
+  compressed_graph: GraphData;
+  raw_prompt_preview: string;
+  compressed_prompt_preview: string;
+}
+
+export interface TibOptions {
+  tibEnabled?: boolean;
+  tibBeta?: number;
+  maxContextTokens?: number | null;
+}
+
+export const TIB_MODE_PRESETS = [
+  { label: "Low", beta: 0.25 },
+  { label: "Balanced", beta: 0.5 },
+  { label: "Tight", beta: 1.0 },
+] as const;
+
+export function getTibModeLabel(beta: number): "Low" | "Balanced" | "Tight" {
+  if (beta <= 0.35) return "Low";
+  if (beta <= 0.75) return "Balanced";
+  return "Tight";
 }
 
 export interface SimilarDecision {
@@ -178,10 +263,14 @@ export async function getBackendHealth(): Promise<BackendHealth> {
 export async function sendChatMessage(
   message: string,
   conversationHistory: ChatMessage[] = [],
+  tibOptions?: TibOptions,
 ): Promise<ChatResponse> {
   const response = await api.post("/api/chat", {
     message,
     conversation_history: conversationHistory,
+    tib_enabled: tibOptions?.tibEnabled ?? true,
+    tib_beta: tibOptions?.tibBeta ?? 0.5,
+    max_context_tokens: tibOptions?.maxContextTokens ?? null,
   });
   return response.data;
 }
@@ -225,6 +314,14 @@ export interface StreamDoneEvent {
     output?: unknown;
   }>;
   decisions_made: string[];
+  tib_telemetry?: TibTelemetry | null;
+  tib_overlay?: TibOverlay | null;
+}
+
+export interface StreamTibTelemetryEvent {
+  type: "tib_telemetry";
+  telemetry: TibTelemetry;
+  overlay?: TibOverlay | null;
 }
 
 export interface StreamErrorEvent {
@@ -443,6 +540,7 @@ export type StreamEvent =
   | StreamToolResultEvent
   | StreamReviewContextEvent
   | StreamSimulationContextEvent
+  | StreamTibTelemetryEvent
   | StreamDoneEvent
   | StreamErrorEvent;
 
@@ -450,6 +548,7 @@ export type StreamEvent =
 export async function* streamChatMessage(
   message: string,
   conversationHistory: ChatMessage[] = [],
+  tibOptions?: TibOptions,
 ): AsyncGenerator<StreamEvent, void, unknown> {
   const response = await fetch(`${API_BASE_URL}/api/chat/stream`, {
     method: "POST",
@@ -459,6 +558,9 @@ export async function* streamChatMessage(
     body: JSON.stringify({
       message,
       conversation_history: conversationHistory,
+      tib_enabled: tibOptions?.tibEnabled ?? true,
+      tib_beta: tibOptions?.tibBeta ?? 0.5,
+      max_context_tokens: tibOptions?.maxContextTokens ?? null,
     }),
   });
 
@@ -525,11 +627,19 @@ export async function* streamChatMessage(
                 type: "simulation_context",
                 simulation_context: parsed.simulation_context,
               };
+            } else if ("tib_telemetry" in parsed && parsed.tool_calls === undefined) {
+              yield {
+                type: "tib_telemetry",
+                telemetry: parsed.tib_telemetry,
+                overlay: parsed.tib_overlay ?? null,
+              };
             } else if (parsed.tool_calls !== undefined) {
               yield {
                 type: "done",
                 tool_calls: parsed.tool_calls,
                 decisions_made: parsed.decisions_made || [],
+                tib_telemetry: parsed.tib_telemetry ?? null,
+                tib_overlay: parsed.tib_overlay ?? null,
               };
             } else if (
               "name" in parsed &&
@@ -1005,6 +1115,28 @@ export async function exportLiveAuditPdf(
     response.headers as Record<string, unknown>,
     liveEvaluation.customer_name || "LiveEvaluation",
   );
+}
+
+// TOPOLOGICAL INFORMATION BOTTLENECK (TIB) PREVIEW API
+export async function previewTibCompression(params: {
+  query: string;
+  entityId?: string | null;
+  depth?: number;
+  limit?: number;
+  tibEnabled?: boolean;
+  tibBeta?: number;
+  maxContextTokens?: number | null;
+}): Promise<TibPreviewResponse> {
+  const response = await api.post<TibPreviewResponse>("/api/tib/compress-preview", {
+    query: params.query,
+    entity_id: params.entityId ?? null,
+    depth: params.depth ?? 2,
+    limit: params.limit ?? 100,
+    tib_enabled: params.tibEnabled ?? true,
+    tib_beta: params.tibBeta ?? 0.5,
+    max_context_tokens: params.maxContextTokens ?? null,
+  });
+  return response.data;
 }
 
 export default api;

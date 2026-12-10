@@ -1,47 +1,63 @@
 # Complete Guide to Installing & Running Context Graph
 
-Everything needed to configure, install, seed, launch, verify, and troubleshoot the **Context Graph** project natively (without Docker) on Windows PowerShell or macOS/Linux.
+Everything needed to configure, install, seed Indian INR data, launch, test, benchmark, and troubleshoot **Context Graph** natively (without Docker) on Windows PowerShell or macOS/Linux.
 
 ---
 
 ## 1. Prerequisites
 
-Check that the required tools are installed before starting:
+Verify Python and Node.js are installed:
 
 ```powershell
-python --version   # Needs Python 3.11+ (tested on 3.13)
+python --version   # Needs Python 3.11+ (tested on Python 3.13)
 node -v            # Needs Node.js 18+
 npm -v             # Comes with Node.js
 ```
 
 You also need:
-- A **Neo4j AuraDB / AuraDS** instance (connection URI like `neo4j+s://xxxx.databases.neo4j.io`) or local Neo4j 5+ database.
-- A **Google Gemini API Key** (from Google AI Studio).
+- A **Neo4j AuraDB / AuraDS** instance (connection URI such as `neo4j+s://xxxx.databases.neo4j.io`) or local Neo4j 5+ database.
+- A **Google Gemini API Key** (from Google AI Studio) for chat & `768d` text embeddings.
+- Optional automatic fallback LLM key (used seamlessly if Gemini hits quota limits or times out):
+  - **Groq Cloud API Key** (`GROQ_API_KEY`, auto-configures `openai/gpt-oss-120b`), or
+  - **xAI Grok API Key** (`GROK_API_KEY`, defaults to `grok-3-mini`).
 
 ---
 
 ## 2. Create the `.env` Configuration File
 
-Create a file named `.env` in the **project root folder** (`context-graph-demo-ui-change/.env`) with your credentials:
+Copy `.env.example` or create a `.env` file in the **project root folder** (`context-graph-demo-ui-change/.env`):
 
 ```env
-# Neo4j Connection
+# Neo4j AuraDB Connection
 NEO4J_URI=neo4j+s://xxxx.databases.neo4j.io
 NEO4J_USERNAME=neo4j
 NEO4J_PASSWORD=your_neo4j_password
 NEO4J_DATABASE=neo4j
 
-# Google Gemini API Key (comma-separate multiple keys in GEMINI_API_KEYS for automatic rotation)
-GEMINI_API_KEY=your_gemini_api_key
-# GEMINI_API_KEYS=key1,key2
+# Google Gemini API Key(s) — comma-separated or numbered keys auto-rotate on quota/errors
+GOOGLE_API_KEY=your_google_api_key
+# GOOGLE_API_KEYS=key_1,key_2
 
-# Optional model defaults
-GEMINI_CHAT_MODEL=gemini-2.5-flash
-GEMINI_EMBEDDING_MODEL=gemini-embedding-001
-GEMINI_EMBEDDING_DIMENSIONS=768
+# Optional Gemini model overrides
+# GEMINI_CHAT_MODEL=gemini-2.5-flash
+# GEMINI_EMBEDDING_MODEL=gemini-embedding-001
+# GEMINI_EMBEDDING_DIMENSIONS=768
+# GEMINI_TIMEOUT=30.0
+
+# Optional Fallback LLM (automatically takes over if Gemini fails or hits rate limits)
+# Option A: Groq Cloud (auto-detected when GROQ_API_KEY is set or key starts with gsk_)
+# GROQ_API_KEY=your_groq_api_key
+# GROQ_CHAT_MODEL=openai/gpt-oss-120b
+# GROQ_BASE_URL=https://api.groq.com/openai/v1
+#
+# Option B: xAI Grok
+# GROK_API_KEY=your_xai_grok_api_key
+# GROK_CHAT_MODEL=grok-3-mini
+# GROK_BASE_URL=https://api.x.ai/v1
+
+# Frontend API URL (defaults cleanly to http://localhost:8000 in local dev)
+NEXT_PUBLIC_API_URL=http://localhost:8000
 ```
-
-> **Note:** Keep `NEXT_PUBLIC_API_URL` unset for local development; the Next.js frontend uses its local proxy configuration cleanly on `localhost`.
 
 ---
 
@@ -52,13 +68,13 @@ GEMINI_EMBEDDING_DIMENSIONS=768
 Run from the **project root** (`context-graph-demo-ui-change`):
 
 ```powershell
-# 1. Install Backend dependencies (includes reportlab, pillow for Audit PDFs & truststore for Windows Neo4j Aura TLS)
+# 1. Create virtualenv & install Backend dependencies (includes numpy, reportlab, pillow & truststore)
 cd backend
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\pip.exe install -e . truststore
 
-# 2. Return to root and install Frontend dependencies
+# 2. Install Frontend dependencies
 cd ..\frontend
 npm install
 cd ..
@@ -69,7 +85,7 @@ cd ..
 Run from the **project root**:
 
 ```bash
-# 1. Install Backend dependencies
+# 1. Create virtualenv & install Backend dependencies
 cd backend
 python3 -m venv .venv
 source .venv/bin/activate
@@ -84,34 +100,25 @@ cd ..
 
 ---
 
-## 4. Seed Sample Data (Only Needed for a Fresh / Empty Neo4j Database)
+## 4. Seed Clean Indian INR (`₹`) Data (Recommended for Fresh / Reset Databases)
 
-Skip this section if your Neo4j instance already contains customers, policies, and decisions.
-
-When the backend starts for the first time, `app.main` automatically creates required constraints and vector/property indexes via `context_graph_client.ensure_indexes()`. To populate sample financial data:
+`generate_indian_data.py` clears existing demo nodes cleanly, verifies vector/uniqueness indexes, and seeds **283 nodes** and **599 relationships** with plain-English Indian banking workflows (`25` People including *Ashik Hegde*, *Aarav Sharma*, *Priya Nair*, *Vikram Patel*; `45` INR accounts; `105` INR transactions; `8` Indian compliance/RBI/SEBI/UPI rules; `60` decisions with embeddings, human reviews & outcomes).
 
 **Windows (PowerShell):**
 ```powershell
-cd backend
-.\.venv\Scripts\python.exe scripts\generate_sample_data.py
-# Optional domain dataset (RBI/SEBI/NPCI/Ashik entities & policies):
-.\.venv\Scripts\python.exe scripts\seed_ashik_data.py
-cd ..
+backend\.venv\Scripts\python.exe backend\scripts\generate_indian_data.py
 ```
 
 **macOS / Linux:**
 ```bash
-cd backend
-source .venv/bin/activate
-python scripts/generate_sample_data.py
-# Optional domain dataset:
-python scripts/seed_ashik_data.py
-cd ..
+cd backend && source .venv/bin/activate && python scripts/generate_indian_data.py && cd ..
 ```
+
+*(Note: Skip this step if you already have live production/demo records you wish to keep.)*
 
 ---
 
-## 5. Run the Project (No Docker Required)
+## 5. Run the Project (Native — No Docker)
 
 Open **two terminal windows** in the project root directory.
 
@@ -144,11 +151,11 @@ cd frontend
 npm run dev
 ```
 
-Open **http://localhost:3000** in your browser.
+Open **http://localhost:3000** (or jump straight to **http://localhost:3000/workspace**).
 
 ---
 
-### Quick Windows One-Liner (Launches Backend in New Window + Frontend Here)
+### Quick Windows One-Liner (Starts Backend in New Window + Frontend Here)
 
 From the **project root** in PowerShell:
 
@@ -157,69 +164,85 @@ Start-Process powershell -ArgumentList "-NoExit", "-Command", "cd '$PWD\backend'
 cd frontend; npm run dev
 ```
 
-*(Optionally run `cd frontend; npm run build; npm run start` instead of `npm run dev` if you want the optimized production server.)*
+*(Optionally run `cd frontend; npm run build; npm run start` instead of `npm run dev` for an optimized production bundle.)*
 
 ---
 
-## 6. Verify Everything Is Working
+## 6. Automated Tests, TIB Benchmark & Health Checks
 
-Run these checks in a separate PowerShell terminal while both servers are running:
-
+### 1. Run Backend Unit Tests (`14` tests)
+Tests Gemini → Groq/Grok failover, Cypher keyword fallback, TIB `beta` monotonicity, duplicate pruning, multi-hop bridge preservation, missing-embedding fallback, and bypass mode:
 ```powershell
-# 1. Verify Backend & Neo4j connectivity
+backend\.venv\Scripts\python.exe -m unittest discover -s backend\tests -v
+```
+
+### 2. Run Reproducible TIB Compression Benchmark
+Evaluates 5 representative multi-hop financial queries across `Low (0.25)`, `Balanced (0.50)`, and `Tight (1.00)` vs. uncompressed baseline (`0.00`):
+```powershell
+# Against live Neo4j AuraDB (automatically falls back to deterministic fixture if offline)
+backend\.venv\Scripts\python.exe backend\scripts\benchmark_tib.py
+
+# Or explicitly force deterministic offline mock fixture:
+backend\.venv\Scripts\python.exe backend\scripts\benchmark_tib.py --mock
+```
+
+### 3. Verify Live Endpoints & Frontend Build
+```powershell
+# Verify Backend, Neo4j connectivity & configured LLM providers
 Invoke-RestMethod -Uri "http://localhost:8000/health"
-# Expected output: status = healthy, neo4j_connected = True
 
-# 2. Verify Frontend responds HTTP 200
+# Verify Frontend routes return HTTP 200
 (Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:3000").StatusCode
-# Expected output: 200
+(Invoke-WebRequest -UseBasicParsing -Uri "http://localhost:3000/workspace").StatusCode
 
-# 3. Verify TypeScript & Next.js production build
+# Test read-only TIB compression preview directly (0 Neo4j writes, 0 LLM calls)
+Invoke-RestMethod -Method Post -Uri "http://localhost:8000/api/tib/compress-preview" -ContentType "application/json" -Body '{"query":"Approve Aarav Sharma personal loan?","tib_enabled":true,"tib_beta":0.5}'
+
+# TypeScript & production build check
 cd frontend
 npx tsc --noEmit
 npm run build
 cd ..
 ```
 
-If any existing historical decisions are missing text embeddings, backfill them once:
-
-```powershell
-Invoke-RestMethod -Method POST -Uri "http://localhost:8000/api/embeddings/batch-update?limit=100"
-```
-
 ---
 
 ## 7. Quick Walkthrough of Implemented Features
 
-1. **AI Assistant & Dynamic Context Graph**:
-   - Ask a question (e.g., *"A customer wants to make a $15,000 wire transfer. What policies apply and are there similar past decisions?"*).
-   - Watch the middle **Context Graph** (switchable between **2D** and **3D**) and right **Decision Trace** update cleanly per query, alongside the plain-language **"In Simple Words"** summary.
-2. **Human Review + Real-World Outcome Learning Loop**:
-   - In chat, choose **Approve**, **Reject**, or **Escalate**, enter your reviewer name/role + rationale, and submit (overrides are highlighted automatically and saved into Neo4j + vector search).
-   - Open **Decision Trace → All Decisions**, pick any decision, and record its **Real-World Outcome** (*Loan Repaid*, *Loan Defaulted*, *Fraud Confirmed*, *False Positive*, *Compliant*). Future AI evaluations automatically learn from those outcomes.
-3. **What-If Explorer (Safe Read-Only Sandbox)**:
-   - Click **What-If Explorer** in the top navigation bar (or **Try What-If** inside a Decision Trace).
-   - **1. Test One Decision**: Move sliders, toggle warning signs, or click **Show Me How This Gets Approved** for instant live counterfactual answers without modifying the database.
-   - **2. Test a Company Rule**: Adjust a policy's maximum dollar limit or risk tolerance and check historical impact across past cases.
-4. **One-Click Audit Dossier PDF**:
-   - Click **Download Audit PDF** on any evaluated chat card, Decision Trace detail view, or decision list card to download `Audit_Dossier_<DecisionID>_<Date>.pdf` complete with proof graph snapshot, compliance checks, cited precedents, chronological AI reasoning steps, and a SHA-256 tamper-evident footer.
+1. **Overview Landing & Workspace (`/`, `/workspace`):**
+   - Start at **http://localhost:3000** for a clean executive overview and sample Indian INR dossiers, then click into `/workspace`.
+2. **AI Assistant + TIB Compression (`Low` / `Balanced` / `Tight`):**
+   - Above the chat box, toggle **TIB Compression: ON / OFF** and pick **Low**, **Balanced**, or **Tight** (or leave `Balanced` active by default).
+   - Click any Indian INR starter prompt (e.g., *Aarav Sharma ₹4,50,000 personal loan*, *Ashik Hegde profile & history*, *Priya Nair ₹1,65,000 late-night UPI*, or *Vikram Patel ₹12,50,000 business loan*).
+   - Watch the **Compression Telemetry** bar and **Decision Trace → TIB Card** show raw vs. compressed tokens, `% Tokens Saved`, kept/bridge/pruned node counts, and expandable keep/drop reasons.
+3. **2D & 3D Context Graph with Ghosted Pruned Overlay:**
+   - Click **Context Graph** (topbar) or **View Graph** (Decision Trace). Switch smoothly between **2D** and **3D**.
+   - Use **Ghosted / Show Pruned (N)** in the modal header to toggle semi-transparent pruned candidate nodes, and click any node to inspect its properties and TIB marginal-gain score (`ΔI`).
+4. **Human Review + Real-World Outcome Learning Loop:**
+   - Submit **Approve**, **Reject**, or **Escalate** directly from the chat review card with your reviewer name and rationale; overrides are highlighted automatically and saved back to Neo4j + vector memory.
+   - Later, open **Decision Trace → All Decisions**, pick any decision, and record its **Real-World Outcome** (*Loan Repaid*, *Loan Defaulted*, *Fraud Confirmed*, *False Positive*, *Compliant / No Issue*).
+5. **What-If Explorer (Read-Only Sandbox in INR `₹`):**
+   - Click **What-If** in the topbar or inside any Decision Trace. Test individual customer amounts/risks with **Show Me How This Gets Approved**, or backtest modified company policy limits across past decisions with zero DB writes.
+6. **One-Click Regulator-Ready Audit Dossier PDF:**
+   - Click **Audit PDF** on any evaluated chat card or Decision Trace to download `Audit_Dossier_<DecisionID>_<Date>.pdf` with a visual proof graph, compliance rules, cited precedents, chronological AI reasoning trace, and SHA-256 checksum footer.
 
 ---
 
 ## 8. Troubleshooting
 
-- **`Failed to DNS resolve` / Neo4j SSL certificate verification failure on Windows**:
-  - Make sure `truststore` is installed inside `backend\.venv`:
+- **Windows Neo4j Aura TLS / DNS issues**:
+  - Ensure `truststore` is installed inside `backend\.venv`:
     ```powershell
     backend\.venv\Scripts\pip.exe install truststore
     ```
-  - Check that `NEO4J_URI`, `NEO4J_USERNAME`, and `NEO4J_PASSWORD` in `.env` match your active Neo4j AuraDB instance (and confirm the AuraDB instance is **Running**, not Paused, in Neo4j Console).
+  - Confirm the AuraDB instance is **Running** (not Paused) in Neo4j Console and `NEO4J_URI` matches `.env`.
+- **Gemini quota or rate-limit errors (`429 RESOURCE_EXHAUSTED`)**:
+  - Add multiple keys under `GOOGLE_API_KEYS=key1,key2` or configure `GROQ_API_KEY` / `GROK_API_KEY` in `.env` so `LLMFallbackClient` automatically fails over without interrupting chat.
+  - Keeping **TIB Compression: ON** (`Balanced` or `Tight`) significantly reduces prompt tokens per turn, helping stay within tighter free-tier TPM limits (e.g., Groq's 8,000 TPM cap).
 - **Port `8000` or `3000` already in use (Windows PowerShell)**:
   ```powershell
-  Get-NetTCPConnection -LocalPort 8000,3000 | Select-Object LocalPort, OwningProcess
+  Get-NetTCPConnection -LocalPort 8000,3000 -State Listen | Select-Object LocalPort, OwningProcess
   Stop-Process -Id <PID> -Force
   ```
-- **API quota / rate-limit errors from Gemini**:
-  - Add multiple comma-separated keys under `GEMINI_API_KEYS=key1,key2` in `.env` so `backend/app/gemini_pool.py` automatically rotates keys.
 - **Stop both running servers**:
   - Press `Ctrl + C` in each terminal window.

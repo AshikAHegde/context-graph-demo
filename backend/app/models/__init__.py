@@ -19,6 +19,7 @@ from .api import (
     OutcomeUpdateRequest,
     PolicyBacktestRequest,
     PolicyParameters,
+    TibPreviewRequest,
     TippingPointRequest,
 )
 from .decisions import (
@@ -72,6 +73,7 @@ __all__ = [
     "AuditPdfExportRequest",
     "LiveAuditEvaluationPayload",
     "LiveAuditToolCall",
+    "TibPreviewRequest",
     "GraphData",
     "GraphNode",
     "GraphRelationship",

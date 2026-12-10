@@ -27,6 +27,7 @@ import { SimulatorDrawer } from "@/components/SimulatorDrawer";
 import {
   getBackendHealth,
   getGraphData,
+  previewTibCompression,
   type CaseWhatIfInputs,
   type CaseWhatIfResponse,
   type ChatMessage,
@@ -35,6 +36,8 @@ import {
   type GraphData,
   type GraphNode,
   type SimulationOverlay,
+  type TibOverlay,
+  type TibTelemetry,
 } from "@/lib/api";
 
 type ConnectionStatus =
@@ -108,6 +111,13 @@ export function WorkspaceView() {
     useState<SimulationOverlay | null>(null);
   const [preSimulationGraph, setPreSimulationGraph] =
     useState<GraphData | null>(null);
+  const [tibEnabled, setTibEnabled] = useState(true);
+  const [tibBeta, setTibBeta] = useState(0.5);
+  const [tibTelemetry, setTibTelemetry] = useState<TibTelemetry | null>(null);
+  const [tibOverlay, setTibOverlay] = useState<TibOverlay | null>(null);
+  const [showPrunedNodes, setShowPrunedNodes] = useState(true);
+  const [previewingTib, setPreviewingTib] = useState(false);
+  const [lastQueryText, setLastQueryText] = useState("");
   const [connectionStatus, setConnectionStatus] =
     useState<ConnectionStatus>("checking");
   const [checkingConnection, setCheckingConnection] = useState(false);
@@ -149,7 +159,66 @@ export function WorkspaceView() {
     setSelectedDecision(null);
     setSimulationOverlay(null);
     setPreSimulationGraph(null);
+    setTibTelemetry(null);
+    setTibOverlay(null);
   }, []);
+
+  const handleConversationUpdate = useCallback((history: ChatMessage[]) => {
+    setConversationHistory(history);
+    const lastUser = [...history].reverse().find((m) => m.role === "user");
+    if (lastUser?.content) {
+      setLastQueryText(lastUser.content);
+    }
+  }, []);
+
+  const handleTibTelemetry = useCallback(
+    (telemetry: TibTelemetry | null, overlay?: TibOverlay | null) => {
+      setTibTelemetry(telemetry);
+      if (overlay !== undefined) {
+        setTibOverlay(overlay);
+      }
+    },
+    [],
+  );
+
+  const handlePreviewTib = useCallback(
+    async (decisionId?: string) => {
+      const targetEntity = decisionId || selectedDecision?.id || null;
+      const anchorQuery =
+        lastQueryText ||
+        selectedDecision?.reasoning_summary ||
+        selectedDecision?.reasoning ||
+        "Check customer history, fraud alerts, and compliance policy limits";
+      setPreviewingTib(true);
+      try {
+        const res = await previewTibCompression({
+          query: anchorQuery,
+          entityId: targetEntity,
+          depth: 2,
+          limit: 100,
+          tibEnabled,
+          tibBeta,
+        });
+        setTibTelemetry(res.telemetry);
+        setTibOverlay(res.overlay);
+        if (res.candidate_graph && res.candidate_graph.nodes.length > 0) {
+          setGraphData(res.candidate_graph);
+          const nextDecisions = res.candidate_graph.nodes
+            .filter(
+              (node) =>
+                node.labels.includes("Decision") && !node.properties.isSchemaNode,
+            )
+            .map(graphNodeToDecision);
+          setGraphDecisions(nextDecisions);
+        }
+      } catch (err) {
+        console.error("Failed to preview TIB compression:", err);
+      } finally {
+        setPreviewingTib(false);
+      }
+    },
+    [lastQueryText, selectedDecision, tibEnabled, tibBeta],
+  );
 
   const handleOpenWhatIf = useCallback(
     (
@@ -368,6 +437,9 @@ export function WorkspaceView() {
         onDecisionNodeClick={handleDecisionNodeClick}
         simulationOverlay={simulationOverlay}
         onExitSimulation={handleExitSimulation}
+        tibOverlay={tibOverlay}
+        showPrunedNodes={showPrunedNodes}
+        onToggleShowPrunedNodes={() => setShowPrunedNodes((v) => !v)}
         connectionStatus={connectionStatus}
         onRetryConnection={() => void checkConnection()}
         checkingConnection={checkingConnection}
@@ -534,13 +606,19 @@ export function WorkspaceView() {
               <div className="panel-content">
                 <ChatInterface
                   conversationHistory={conversationHistory}
-                  onConversationUpdate={setConversationHistory}
+                  onConversationUpdate={handleConversationUpdate}
                   onDecisionSelect={handleDecisionSelect}
                   onGraphUpdate={handleGraphUpdate}
                   onNewQuery={handleNewQuery}
                   onDecisionCreated={handleDecisionCreated}
                   onSimulationContext={handleSimulationContext}
                   onOpenWhatIf={handleOpenWhatIf}
+                  tibEnabled={tibEnabled}
+                  tibBeta={tibBeta}
+                  onTibEnabledChange={setTibEnabled}
+                  onTibBetaChange={setTibBeta}
+                  onTibTelemetry={handleTibTelemetry}
+                  showPrunedNodes={showPrunedNodes}
                 />
               </div>
             </div>
@@ -599,6 +677,10 @@ export function WorkspaceView() {
                   onOpenWhatIf={(id) => handleOpenWhatIf(id)}
                   onOpenGraph={(d) => void handleOpenGraphOverlay(d)}
                   graphDecisions={graphDecisions}
+                  tibTelemetry={tibTelemetry}
+                  tibBeta={tibBeta}
+                  previewingTib={previewingTib}
+                  onPreviewTib={(id) => void handlePreviewTib(id)}
                 />
               </div>
             </div>

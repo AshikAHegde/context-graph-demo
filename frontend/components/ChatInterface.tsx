@@ -36,6 +36,10 @@ import {
   type CaseWhatIfInputs,
   type CaseWhatIfResponse,
   type LiveAuditEvaluationPayload,
+  type TibTelemetry,
+  type TibOverlay,
+  TIB_MODE_PRESETS,
+  getTibModeLabel,
 } from "@/lib/api";
 import { captureGraphCanvasPng, savePdfBlob } from "@/lib/auditExport";
 
@@ -52,6 +56,12 @@ interface ChatInterfaceProps {
     inputs?: CaseWhatIfInputs | null,
     result?: CaseWhatIfResponse | null,
   ) => void;
+  tibEnabled?: boolean;
+  tibBeta?: number;
+  onTibEnabledChange?: (enabled: boolean) => void;
+  onTibBetaChange?: (beta: number) => void;
+  onTibTelemetry?: (telemetry: TibTelemetry | null, overlay?: TibOverlay | null) => void;
+  showPrunedNodes?: boolean;
 }
 
 interface ToolCall {
@@ -74,6 +84,8 @@ interface MessageWithGraph extends ChatMessage {
   reviewContext?: ReviewContext;
   submittedReview?: SubmittedReviewState;
   simulationContext?: ChatSimulationContext;
+  tibTelemetry?: TibTelemetry | null;
+  tibOverlay?: TibOverlay | null;
 }
 
 // Merge graph data from multiple tool calls within the same query
@@ -178,7 +190,34 @@ export function ChatInterface({
   onDecisionCreated,
   onSimulationContext,
   onOpenWhatIf,
+  tibEnabled: controlledTibEnabled,
+  tibBeta: controlledTibBeta,
+  onTibEnabledChange,
+  onTibBetaChange,
+  onTibTelemetry,
+  showPrunedNodes = true,
 }: ChatInterfaceProps) {
+  const [internalTibEnabled, setInternalTibEnabled] = useState(true);
+  const [internalTibBeta, setInternalTibBeta] = useState(0.5);
+  const tibEnabled = controlledTibEnabled ?? internalTibEnabled;
+  const tibBeta = controlledTibBeta ?? internalTibBeta;
+
+  const setTibEnabledState = useCallback(
+    (next: boolean) => {
+      if (onTibEnabledChange) onTibEnabledChange(next);
+      else setInternalTibEnabled(next);
+    },
+    [onTibEnabledChange],
+  );
+
+  const setTibBetaState = useCallback(
+    (next: number) => {
+      if (onTibBetaChange) onTibBetaChange(next);
+      else setInternalTibBeta(next);
+    },
+    [onTibBetaChange],
+  );
+
   const [messages, setMessages] = useState<MessageWithGraph[]>([]);
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
@@ -231,10 +270,13 @@ export function ChatInterface({
       let graphData: GraphData | undefined;
       let agentContext: AgentContext | undefined;
       let reviewContext: ReviewContext | undefined;
+      let latestTibTelemetry: TibTelemetry | null = null;
+      let latestTibOverlay: TibOverlay | null = null;
 
       for await (const event of streamChatMessage(
         userMessage.content,
         messages.map((m) => ({ role: m.role, content: m.content })),
+        { tibEnabled, tibBeta },
       )) {
         switch (event.type) {
           case "agent_context":
@@ -305,6 +347,11 @@ export function ChatInterface({
                     onGraphUpdate(graphData);
                     foundGraphData = true;
                   }
+                }
+                if (result.tib_telemetry && typeof result.tib_telemetry === "object") {
+                  latestTibTelemetry = result.tib_telemetry as TibTelemetry;
+                  latestTibOverlay = (result.tib_overlay as TibOverlay | undefined) ?? latestTibOverlay;
+                  onTibTelemetry?.(latestTibTelemetry, latestTibOverlay);
                 }
                 // Also check for direct nodes/relationships (legacy format)
                 else if (result.nodes && result.relationships) {
@@ -387,7 +434,29 @@ export function ChatInterface({
             });
             break;
 
+          case "tib_telemetry":
+            latestTibTelemetry = event.telemetry;
+            latestTibOverlay = event.overlay ?? latestTibOverlay;
+            onTibTelemetry?.(latestTibTelemetry, latestTibOverlay);
+            setMessages((prev) => {
+              const updated = [...prev];
+              if (updated[assistantMessageIndex]) {
+                updated[assistantMessageIndex] = {
+                  ...updated[assistantMessageIndex],
+                  tibTelemetry: latestTibTelemetry,
+                  tibOverlay: latestTibOverlay,
+                };
+              }
+              return updated;
+            });
+            break;
+
           case "done":
+            if (event.tib_telemetry) {
+              latestTibTelemetry = event.tib_telemetry;
+              latestTibOverlay = event.tib_overlay ?? latestTibOverlay;
+              onTibTelemetry?.(latestTibTelemetry, latestTibOverlay);
+            }
             // Final update with complete data
             // Use local toolCalls array which has outputs populated from tool_result events
             setMessages((prev) => {
@@ -399,6 +468,8 @@ export function ChatInterface({
                 graphData,
                 agentContext,
                 reviewContext,
+                tibTelemetry: latestTibTelemetry,
+                tibOverlay: latestTibOverlay,
               };
               return updated;
             });
@@ -444,9 +515,13 @@ export function ChatInterface({
     input,
     isLoading,
     messages,
+    tibEnabled,
+    tibBeta,
     onConversationUpdate,
     onGraphUpdate,
     onNewQuery,
+    onSimulationContext,
+    onTibTelemetry,
     scrollToBottom,
   ]);
 
@@ -531,6 +606,7 @@ export function ChatInterface({
                   idx === messages.length - 1 &&
                   message.role === "assistant"
                 }
+                showPrunedNodes={showPrunedNodes}
                 onDecisionClick={onDecisionSelect}
                 onOpenWhatIf={onOpenWhatIf}
                 onNodeClick={(nodeId, labels) => {
@@ -588,6 +664,34 @@ export function ChatInterface({
         bg="bg.surface"
         zIndex={10}
       >
+        {/* Compact TIB Compression Control Bar */}
+        <div className="tib-control-bar" aria-label="TIB context compression controls">
+          <div className="tib-control-left">
+            <button
+              type="button"
+              className={`tib-toggle-pill${tibEnabled ? " active" : ""}`}
+              onClick={() => setTibEnabledState(!tibEnabled)}
+              title="Toggle Topological Information Bottleneck (TIB) subgraph pruning"
+            >
+              <span className="tib-dot" />
+              TIB Compression: {tibEnabled ? "ON" : "OFF"}
+            </button>
+            <div className="tib-presets" role="group" aria-label="TIB compression level">
+              {TIB_MODE_PRESETS.map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  disabled={!tibEnabled}
+                  className={`tib-preset-btn${tibEnabled && getTibModeLabel(tibBeta) === preset.label ? " active" : ""}`}
+                  onClick={() => setTibBetaState(preset.beta)}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
         <Flex gap={2}>
           <Textarea
             ref={textareaRef}
@@ -866,6 +970,7 @@ function ChatMessageBubble({
   message,
   messageIndex,
   isStreaming,
+  showPrunedNodes = true,
   onDecisionClick,
   onOpenWhatIf,
   onNodeClick,
@@ -874,6 +979,7 @@ function ChatMessageBubble({
   message: MessageWithGraph;
   messageIndex: number;
   isStreaming?: boolean;
+  showPrunedNodes?: boolean;
   onDecisionClick: (decision: Decision) => void;
   onOpenWhatIf?: (
     decisionId: string,
@@ -924,6 +1030,54 @@ function ChatMessageBubble({
         {/* Tool calls disclosure (for assistant messages) */}
         {!isUser && message.toolCalls && message.toolCalls.length > 0 && (
           <ToolCallsDisclosure toolCalls={message.toolCalls} />
+        )}
+
+        {/* Compact TIB telemetry bar */}
+        {!isUser && message.tibTelemetry && message.tibTelemetry.raw_node_count > 0 && (
+          <Flex
+            mb={2.5}
+            px={2.5}
+            py={1.5}
+            borderRadius="md"
+            border="1px solid"
+            borderColor={
+              message.tibTelemetry.tib_enabled
+                ? "rgba(196, 242, 107, 0.28)"
+                : "var(--border)"
+            }
+            bg={
+              message.tibTelemetry.tib_enabled
+                ? "rgba(196, 242, 107, 0.06)"
+                : "rgba(148, 163, 184, 0.06)"
+            }
+            justify="space-between"
+            align="center"
+            gap={2}
+            flexWrap="wrap"
+            fontSize="11px"
+          >
+            <HStack gap={1.5}>
+              <Badge
+                size="xs"
+                colorPalette={message.tibTelemetry.tib_enabled ? "green" : "gray"}
+                variant="subtle"
+              >
+                {message.tibTelemetry.tib_enabled
+                  ? `TIB ${getTibModeLabel(message.tibTelemetry.beta)}`
+                  : "TIB Bypassed"}
+              </Badge>
+              <Text color="var(--heading)" fontWeight="600">
+                {message.tibTelemetry.tib_enabled
+                  ? `${message.tibTelemetry.token_reduction_pct}% tokens saved`
+                  : `${message.tibTelemetry.raw_tokens} raw tokens`}
+              </Text>
+            </HStack>
+            <Text color="var(--muted)" fontSize="11px">
+              {message.tibTelemetry.kept_node_count}/{message.tibTelemetry.raw_node_count} nodes ·{" "}
+              {message.tibTelemetry.compressed_tokens}/{message.tibTelemetry.raw_tokens} tok ·{" "}
+              {message.tibTelemetry.compression_latency_ms}ms
+            </Text>
+          </Flex>
         )}
 
         {/* Message content */}
@@ -1125,10 +1279,13 @@ function ChatMessageBubble({
             graphData={message.graphData}
             height="250px"
             onNodeClick={onNodeClick}
+            tibOverlay={message.tibOverlay}
+            showPrunedNodes={showPrunedNodes}
           />
           <Text fontSize="xs" color="fg.muted" mt={1}>
-            {message.graphData.nodes.length} nodes,{" "}
-            {message.graphData.relationships.length} relationships
+            {message.tibOverlay?.enabled && !showPrunedNodes
+              ? `${message.tibOverlay.kept_node_count} kept nodes (${message.tibOverlay.pruned_node_count} pruned hidden)`
+              : `${message.graphData.nodes.length} nodes, ${message.graphData.relationships.length} relationships`}
           </Text>
         </Box>
       )}

@@ -15,7 +15,14 @@ import {
   Textarea,
   Input,
 } from "@chakra-ui/react";
-import { LuDownload, LuFileText, LuNetwork } from "react-icons/lu";
+import {
+  LuChevronDown,
+  LuChevronUp,
+  LuDownload,
+  LuFileText,
+  LuNetwork,
+  LuSparkles,
+} from "react-icons/lu";
 import {
   exportDecisionAuditPdf,
   getSimilarDecisions,
@@ -26,6 +33,8 @@ import {
   type SimilarDecision,
   type CausalChain,
   type GraphData,
+  type TibTelemetry,
+  getTibModeLabel,
 } from "@/lib/api";
 import { captureGraphCanvasPng, savePdfBlob } from "@/lib/auditExport";
 
@@ -36,6 +45,10 @@ interface DecisionTracePanelProps {
   onOpenWhatIf?: (decisionId: string) => void;
   onOpenGraph?: (decision?: Decision) => void;
   graphDecisions?: Decision[]; // Decisions from the graph visualization
+  tibTelemetry?: TibTelemetry | null;
+  tibBeta?: number;
+  previewingTib?: boolean;
+  onPreviewTib?: (decisionId?: string) => void;
 }
 
 const OUTCOME_PRESETS: Array<{ value: string; label: string; palette: string }> = [
@@ -253,6 +266,10 @@ export function DecisionTracePanel({
   onOpenWhatIf,
   onOpenGraph,
   graphDecisions = [],
+  tibTelemetry = null,
+  tibBeta = 0.5,
+  previewingTib = false,
+  onPreviewTib,
 }: DecisionTracePanelProps) {
   const [similarDecisions, setSimilarDecisions] = useState<SimilarDecision[]>(
     [],
@@ -516,6 +533,16 @@ export function DecisionTracePanel({
         </Box>
 
         <Box flex={1} minH={0} overflowY="auto" px={4} py={3} className="trace-scroll-body">
+          {tibTelemetry && tibTelemetry.raw_node_count > 0 && (
+            <Box mb={3}>
+              <TibTelemetryCard
+                telemetry={tibTelemetry}
+                currentBeta={tibBeta}
+                previewing={previewingTib}
+                onPreview={onPreviewTib ? () => onPreviewTib() : undefined}
+              />
+            </Box>
+          )}
           {listMode === "browse" && loadingBrowse ? (
             <Flex justify="center" py={6}>
               <Spinner size="sm" />
@@ -708,6 +735,14 @@ export function DecisionTracePanel({
       <Box flex={1} minH={0} overflowY="auto" px={4} py={3} className="trace-scroll-body">
         {detailTab === "summary" && (
           <VStack gap={3.5} align="stretch">
+            {(tibTelemetry?.raw_node_count || onPreviewTib) && (
+              <TibTelemetryCard
+                telemetry={tibTelemetry}
+                currentBeta={tibBeta}
+                previewing={previewingTib}
+                onPreview={onPreviewTib ? () => onPreviewTib(decision.id) : undefined}
+              />
+            )}
             <Box className="trace-simple-summary-box">
               <Flex justify="space-between" align="center" gap={2} mb={2} flexWrap="wrap">
                 <Heading size="xs" color="var(--heading)">
@@ -1017,6 +1052,219 @@ export function DecisionTracePanel({
         )}
       </Box>
     </Flex>
+  );
+}
+
+const PRUNE_REASON_LABELS: Record<string, { label: string; palette: string }> = {
+  high_redundancy: { label: "High Redundancy", palette: "orange" },
+  low_info_per_token: { label: "Low Info/Token", palette: "gray" },
+  budget_limit: { label: "Token Budget Cap", palette: "purple" },
+  negative_bottleneck_gain: { label: "Threshold Cutoff", palette: "red" },
+};
+
+function TibTelemetryCard({
+  telemetry,
+  currentBeta = 0.5,
+  previewing = false,
+  onPreview,
+}: {
+  telemetry: TibTelemetry | null;
+  currentBeta?: number;
+  previewing?: boolean;
+  onPreview?: () => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  if (!telemetry || telemetry.raw_node_count === 0) {
+    if (!onPreview) return null;
+    return (
+      <Box className="tib-telemetry-card">
+        <Flex justify="space-between" align="center" gap={2} flexWrap="wrap">
+          <Box>
+            <Text fontSize="xs" fontWeight="700" color="var(--heading)">
+              TIB Subgraph Compression
+            </Text>
+            <Text fontSize="2xs" color="var(--muted)">
+              Run bottleneck solver in {getTibModeLabel(currentBeta)} mode on this case&apos;s neighborhood
+            </Text>
+          </Box>
+          <Button
+            size="2xs"
+            variant="outline"
+            borderColor="rgba(196, 242, 107, 0.4)"
+            color="var(--lime)"
+            loading={previewing}
+            loadingText="Scoring..."
+            onClick={onPreview}
+          >
+            <LuSparkles />
+            Run TIB Preview
+          </Button>
+        </Flex>
+      </Box>
+    );
+  }
+
+  const keptList = telemetry.kept_nodes || [];
+  const prunedList = telemetry.pruned_nodes || [];
+  const betaChanged = Math.abs(telemetry.beta - currentBeta) >= 0.04;
+
+  return (
+    <Box className="tib-telemetry-card">
+      <Flex justify="space-between" align="center" gap={2} flexWrap="wrap" mb={2}>
+        <HStack gap={1.5} flexWrap="wrap">
+          <Badge
+            size="xs"
+            colorPalette={telemetry.tib_enabled ? "green" : "gray"}
+            variant="solid"
+          >
+            {telemetry.tib_enabled ? `TIB Active · ${getTibModeLabel(telemetry.beta)}` : "TIB OFF (Raw)"}
+          </Badge>
+          <Badge
+            size="xs"
+            colorPalette={telemetry.tib_enabled ? "teal" : "gray"}
+            variant="subtle"
+          >
+            {telemetry.token_reduction_pct.toFixed(1)}% Tokens Saved
+          </Badge>
+          <Badge
+            size="xs"
+            colorPalette={telemetry.connectivity_preserved ? "blue" : "orange"}
+            variant="outline"
+          >
+            {telemetry.connectivity_preserved ? "Paths Connected" : "Partial Graph"}
+          </Badge>
+        </HStack>
+
+        {onPreview && (
+          <Button
+            size="2xs"
+            variant="outline"
+            borderColor={
+              betaChanged ? "rgba(196, 242, 107, 0.55)" : "var(--border)"
+            }
+            color={betaChanged ? "var(--lime)" : "var(--muted)"}
+            loading={previewing}
+            loadingText="Updating..."
+            onClick={onPreview}
+          >
+            {betaChanged
+              ? `Apply ${getTibModeLabel(currentBeta)}`
+              : `Re-score (${getTibModeLabel(currentBeta)})`}
+          </Button>
+        )}
+      </Flex>
+
+      <div className="tib-metrics-grid">
+        <div className="tib-metric-cell">
+          <span className="tib-metric-label">PROMPT TOKENS</span>
+          <strong className="tib-metric-value">
+            {telemetry.raw_tokens} → {telemetry.compressed_tokens}
+          </strong>
+        </div>
+        <div className="tib-metric-cell">
+          <span className="tib-metric-label">SUBGRAPH NODES</span>
+          <strong className="tib-metric-value">
+            {telemetry.kept_node_count} / {telemetry.raw_node_count}
+            {telemetry.bridge_node_count > 0 ? ` (+${telemetry.bridge_node_count} bridge)` : ""}
+          </strong>
+        </div>
+        <div className="tib-metric-cell">
+          <span className="tib-metric-label">SOLVER LATENCY</span>
+          <strong className="tib-metric-value">{telemetry.compression_latency_ms} ms</strong>
+        </div>
+        <div className="tib-metric-cell">
+          <span className="tib-metric-label">OBJECTIVE F(G_sub)</span>
+          <strong className="tib-metric-value">{telemetry.objective_score.toFixed(2)}</strong>
+        </div>
+      </div>
+
+      <Button
+        size="2xs"
+        variant="ghost"
+        color="var(--blue)"
+        w="100%"
+        mt={2}
+        justifyContent="space-between"
+        onClick={() => setExpanded((v) => !v)}
+      >
+        <span>
+          Inspect Kept ({telemetry.kept_node_count}) vs Pruned ({telemetry.pruned_node_count}) Nodes
+        </span>
+        {expanded ? <LuChevronUp /> : <LuChevronDown />}
+      </Button>
+
+      {expanded && (
+        <VStack align="stretch" gap={2.5} mt={2} pt={2} borderTop="1px solid" borderColor="var(--border)">
+          {keptList.length > 0 && (
+            <Box>
+              <Text fontSize="2xs" fontWeight="700" color="var(--lime)" textTransform="uppercase" letterSpacing="wider" mb={1}>
+                Kept Sufficient Subgraph (Top {Math.min(keptList.length, 8)})
+              </Text>
+              <VStack align="stretch" gap={1}>
+                {keptList.slice(0, 8).map((n) => (
+                  <Box key={n.id} className="tib-node-row kept">
+                    <Flex justify="space-between" align="center" gap={1.5}>
+                      <HStack gap={1.5} minW={0}>
+                        <Badge
+                          size="xs"
+                          colorPalette={n.role === "anchor" ? "blue" : n.role === "bridge" ? "orange" : "green"}
+                          variant="solid"
+                        >
+                          {n.role}
+                        </Badge>
+                        <Text fontSize="xs" fontWeight="600" color="var(--heading)" lineClamp={1}>
+                          {n.caption}
+                        </Text>
+                      </HStack>
+                      <Text fontSize="2xs" color="var(--muted)" flexShrink={0}>
+                        ΔI {n.marginal_gain.toFixed(2)} · {n.token_cost}t
+                      </Text>
+                    </Flex>
+                  </Box>
+                ))}
+              </VStack>
+            </Box>
+          )}
+
+          {prunedList.length > 0 && (
+            <Box>
+              <Text fontSize="2xs" fontWeight="700" color="#fb7185" textTransform="uppercase" letterSpacing="wider" mb={1}>
+                Pruned Candidate Nodes (Top {Math.min(prunedList.length, 8)})
+              </Text>
+              <VStack align="stretch" gap={1}>
+                {prunedList.slice(0, 8).map((n) => {
+                  const meta = PRUNE_REASON_LABELS[n.reason_code] || {
+                    label: n.reason_code.replace(/_/g, " "),
+                    palette: "gray",
+                  };
+                  return (
+                    <Box key={n.id} className="tib-node-row pruned">
+                      <Flex justify="space-between" align="center" gap={1.5} flexWrap="wrap">
+                        <HStack gap={1.5} minW={0}>
+                          <Badge size="xs" colorPalette={meta.palette} variant="outline">
+                            {meta.label}
+                          </Badge>
+                          <Text fontSize="xs" color="var(--text)" lineClamp={1}>
+                            {n.caption}
+                          </Text>
+                        </HStack>
+                        <Text fontSize="2xs" color="var(--muted)" flexShrink={0}>
+                          -{n.token_cost} tok
+                        </Text>
+                      </Flex>
+                      <Text fontSize="2xs" color="var(--muted)" mt={0.5}>
+                        {n.reason}
+                      </Text>
+                    </Box>
+                  );
+                })}
+              </VStack>
+            </Box>
+          )}
+        </VStack>
+      )}
+    </Box>
   );
 }
 

@@ -2645,3 +2645,166 @@ html.light .landing-dossier {
     border-bottom: 0;
   }
 }
+
+/* ============================================
+   TIB CONTEXT COMPRESSION CONTROLS & TELEMETRY
+   ============================================ */
+
+.tib-control-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-raised);
+}
+
+.tib-control-left {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tib-toggle-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--control-bg);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 150ms ease;
+}
+
+.tib-toggle-pill.active {
+  border-color: rgba(196, 242, 107, 0.45);
+  background: rgba(196, 242, 107, 0.12);
+  color: var(--lime);
+}
+
+.tib-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.tib-presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tib-preset-btn {
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 140ms ease;
+}
+
+.tib-preset-btn:hover:not(:disabled) {
+  color: var(--heading);
+  border-color: rgba(112, 184, 255, 0.38);
+}
+
+.tib-preset-btn.active {
+  background: rgba(112, 184, 255, 0.14);
+  border-color: rgba(112, 184, 255, 0.48);
+  color: var(--blue);
+  font-weight: 600;
+}
+
+.tib-preset-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.tib-pruned-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--control-bg);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 150ms ease;
+}
+
+.tib-pruned-toggle.active {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+  color: #fbbf24;
+}
+
+.tib-telemetry-card {
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-raised);
+}
+
+.tib-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.tib-metric-cell {
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tib-metric-label {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--subtle);
+}
+
+.tib-metric-value {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--heading);
+  font-variant-numeric: tabular-nums;
+}
+
+.tib-node-row {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--panel-bg);
+}
+
+.tib-node-row.kept {
+  border-left: 2px solid var(--lime);
+}
+
+.tib-node-row.pruned {
+  border-left: 2px solid #fb7185;
+  opacity: 0.92;
+}

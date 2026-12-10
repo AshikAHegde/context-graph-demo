@@ -25,9 +25,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from sse_starlette.sse import EventSourceResponse
 
-from .agent import ContextGraphAgent, get_graph_data_for_entity
+from .agent import ContextGraphAgent, _format_graph_data, get_graph_data_for_entity
 from .audit_pdf import build_audit_dossier_data, render_audit_pdf
 from .config import config
+from .context_compressor import context_compressor
 from .gemini_pool import gemini_pool
 from .llm_fallback import grok_pool
 
@@ -55,6 +56,7 @@ from .models import (
     HumanReviewRequest,
     OutcomeUpdateRequest,
     PolicyBacktestRequest,
+    TibPreviewRequest,
     TippingPointRequest,
 )
 from .simulator import (
@@ -169,7 +171,13 @@ async def chat(request: ChatRequest):
         logger.info("Creating ContextGraphAgent...")
         async with ContextGraphAgent() as agent:
             logger.info("Agent connected, sending query...")
-            result = await agent.query(request.message, conversation_history=history)
+            result = await agent.query(
+                request.message,
+                conversation_history=history,
+                tib_enabled=request.tib_enabled,
+                tib_beta=request.tib_beta,
+                max_context_tokens=request.max_context_tokens,
+            )
             logger.info("Query completed successfully")
 
             return ChatResponse(
@@ -177,6 +185,7 @@ async def chat(request: ChatRequest):
                 session_id=session_id,
                 tool_calls=result.get("tool_calls", []),
                 decisions_made=result.get("decisions_made", []),
+                tib_telemetry=result.get("tib_telemetry"),
             )
     except Exception as e:
         logger.error(f"Chat error: {traceback.format_exc()}")
@@ -213,7 +222,11 @@ async def chat_stream(request: ChatRequest):
                     """Process agent events and put them in the queue."""
                     try:
                         async for event in agent.query_stream(
-                            request.message, conversation_history=history
+                            request.message,
+                            conversation_history=history,
+                            tib_enabled=request.tib_enabled,
+                            tib_beta=request.tib_beta,
+                            max_context_tokens=request.max_context_tokens,
                         ):
                             await event_queue.put(event)
                         await event_queue.put(None)  # Signal completion
@@ -279,6 +292,16 @@ async def chat_stream(request: ChatRequest):
                                     "event": "simulation_context",
                                     "data": _sse_json({"simulation_context": event["simulation_context"]}),
                                 }
+                            elif event["type"] == "tib_telemetry":
+                                yield {
+                                    "event": "tib_telemetry",
+                                    "data": _sse_json(
+                                        {
+                                            "tib_telemetry": event["telemetry"],
+                                            "tib_overlay": event.get("overlay"),
+                                        }
+                                    ),
+                                }
                             elif event["type"] == "done":
                                 logger.info("Stream completed successfully")
                                 yield {
@@ -288,6 +311,8 @@ async def chat_stream(request: ChatRequest):
                                             "session_id": session_id,
                                             "tool_calls": event.get("tool_calls", []),
                                             "decisions_made": event.get("decisions_made", []),
+                                            "tib_telemetry": event.get("tib_telemetry"),
+                                            "tib_overlay": event.get("tib_overlay"),
                                         }
                                     ),
                                 }
@@ -1055,6 +1080,78 @@ async def export_unified_audit_pdf(request: AuditPdfExportRequest):
         raise
     except Exception as e:
         logger.error(f"Audit PDF generation error: {traceback.format_exc()}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ============================================
+# TIB COMPRESSION PREVIEW ENDPOINT (READ-ONLY)
+# ============================================
+
+
+@app.post("/api/tib/compress-preview")
+async def preview_tib_compression(request: TibPreviewRequest):
+    """
+    Read-only debug & comparison endpoint for Topological Information Bottleneck (TIB).
+    Returns exact before/after subgraph diff, telemetry, overlay, and prompt previews
+    without mutating Neo4j or invoking any LLM.
+    """
+    try:
+        def _run_preview():
+            anchor_ids = context_graph_client.resolve_tib_preview_anchors(
+                query=request.query,
+                entity_id=request.entity_id,
+                limit=4,
+            )
+            if not anchor_ids:
+                return None
+
+            graph_model, node_embs, anchor_eids = context_graph_client.get_candidate_subgraph_for_entities(
+                ids=anchor_ids,
+                depth=request.depth,
+                primary_limit=25,
+                total_limit=request.limit,
+            )
+            formatted_graph = _format_graph_data(graph_model)
+
+            q_emb = None
+            try:
+                q_emb = vector_client.generate_embedding(request.query)
+            except Exception:
+                q_emb = None
+
+            merged_anchors = list(dict.fromkeys([*anchor_eids, *anchor_ids]))
+            compressed = context_compressor.compress_subgraph(
+                graph_data=formatted_graph,
+                query_text=request.query,
+                query_embedding=q_emb,
+                node_embeddings=node_embs,
+                anchor_ids=merged_anchors,
+                beta=request.tib_beta,
+                max_context_tokens=request.max_context_tokens,
+                tib_enabled=request.tib_enabled,
+            )
+            return {
+                "read_only": True,
+                "anchors_resolved": anchor_ids,
+                "telemetry": compressed["telemetry"],
+                "overlay": compressed["tib_overlay"],
+                "candidate_graph": compressed["candidate_graph"],
+                "compressed_graph": compressed["compressed_graph"],
+                "raw_prompt_preview": compressed["raw_context_text"],
+                "compressed_prompt_preview": compressed["compressed_context_text"],
+            }
+
+        payload = await asyncio.to_thread(_run_preview)
+        if not payload:
+            raise HTTPException(
+                status_code=404,
+                detail="No matching anchor entities or candidate subgraph found for query.",
+            )
+        return payload
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"TIB preview error: {traceback.format_exc()}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

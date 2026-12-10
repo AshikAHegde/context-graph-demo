@@ -5,12 +5,21 @@ import dynamic from "next/dynamic";
 import {
   LuActivity,
   LuBox,
+  LuEye,
+  LuEyeOff,
   LuNetwork,
   LuRefreshCw,
   LuSquare,
   LuX,
 } from "react-icons/lu";
-import type { Decision, GraphData, GraphNode, SimulationOverlay } from "@/lib/api";
+import {
+  type Decision,
+  type GraphData,
+  type GraphNode,
+  type SimulationOverlay,
+  type TibOverlay,
+  getTibModeLabel,
+} from "@/lib/api";
 
 const ContextGraphView = dynamic(
   () => import("@/components/ContextGraphView").then((mod) => mod.ContextGraphView),
@@ -37,6 +46,9 @@ interface ContextGraphOverlayProps {
   onDecisionNodeClick: (node: GraphNode) => void;
   simulationOverlay: SimulationOverlay | null;
   onExitSimulation: () => void;
+  tibOverlay?: TibOverlay | null;
+  showPrunedNodes?: boolean;
+  onToggleShowPrunedNodes?: () => void;
   connectionStatus: OverlayConnectionStatus;
   onRetryConnection: () => void;
   checkingConnection: boolean;
@@ -56,6 +68,9 @@ export function ContextGraphOverlay({
   onDecisionNodeClick,
   simulationOverlay,
   onExitSimulation,
+  tibOverlay = null,
+  showPrunedNodes = true,
+  onToggleShowPrunedNodes,
   connectionStatus,
   onRetryConnection,
   checkingConnection,
@@ -126,6 +141,48 @@ export function ContextGraphOverlay({
           </div>
 
           <div className="glass-graph-controls">
+            {tibOverlay && tibOverlay.raw_node_count > 0 && (
+              <>
+                <span
+                  className="graph-count"
+                  style={{
+                    borderColor: tibOverlay.enabled
+                      ? "rgba(196, 242, 107, 0.36)"
+                      : "var(--border)",
+                    color: tibOverlay.enabled ? "var(--lime)" : "var(--muted)",
+                  }}
+                  title="Topological Information Bottleneck pruning summary"
+                >
+                  {tibOverlay.enabled
+                    ? `TIB ${getTibModeLabel(tibOverlay.beta)} · -${tibOverlay.token_reduction_pct}% tokens`
+                    : "TIB OFF (Raw)"}
+                </span>
+                {tibOverlay.enabled &&
+                  tibOverlay.pruned_node_count > 0 &&
+                  onToggleShowPrunedNodes && (
+                    <button
+                      type="button"
+                      className={`tib-pruned-toggle${showPrunedNodes ? " active" : ""}`}
+                      onClick={onToggleShowPrunedNodes}
+                      title={
+                        showPrunedNodes
+                          ? "Hide pruned candidate nodes to view minimal G_sub"
+                          : "Show pruned candidate nodes as ghost overlay"
+                      }
+                    >
+                      {showPrunedNodes ? (
+                        <LuEye aria-hidden="true" />
+                      ) : (
+                        <LuEyeOff aria-hidden="true" />
+                      )}
+                      <span>
+                        {showPrunedNodes ? "Ghosted" : "Show"} Pruned ({tibOverlay.pruned_node_count})
+                      </span>
+                    </button>
+                  )}
+              </>
+            )}
+
             <span className="graph-count">
               <LuActivity aria-hidden="true" />
               {nodeCount > 0 ? `${nodeCount} NODES · ${relCount} LINKS` : "NO SUBGRAPH"}
@@ -184,6 +241,8 @@ export function ContextGraphOverlay({
               theme={theme}
               simulationOverlay={simulationOverlay}
               onExitSimulation={onExitSimulation}
+              tibOverlay={tibOverlay}
+              showPrunedNodes={showPrunedNodes}
             />
           ) : (
             <div

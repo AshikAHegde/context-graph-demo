@@ -245,10 +245,10 @@ class ContextGraphClient:
                 WHERE toLower(p.name) CONTAINS toLower($query)
                    OR toLower(p.email) CONTAINS toLower($query)
                    OR EXISTS {
-                       MATCH (p)-[:OWNS]->(a:Account)
+                       MATCH (p)-[:OWNS|OWNS_ACCOUNT]->(a:Account)
                        WHERE a.account_number CONTAINS $query
                    }
-                OPTIONAL MATCH (p)-[:OWNS]->(a:Account)
+                OPTIONAL MATCH (p)-[:OWNS|OWNS_ACCOUNT]->(a:Account)
                 OPTIONAL MATCH (d:Decision)-[:ABOUT]->(p)
                 RETURN p.id AS id,
                        p.name AS name,
@@ -269,7 +269,7 @@ class ContextGraphClient:
             result = session.run(
                 """
                 MATCH (p:Person {id: $customer_id})
-                OPTIONAL MATCH (p)-[:OWNS]->(a:Account)
+                OPTIONAL MATCH (p)-[:OWNS|OWNS_ACCOUNT]->(a:Account)
                 OPTIONAL MATCH (p)-[:WORKS_FOR]->(o:Organization)
                 WITH p, collect(DISTINCT a {.*}) AS accounts, collect(DISTINCT o {.*}) AS organizations
                 RETURN p {
@@ -1514,6 +1514,228 @@ class ContextGraphClient:
             "policies": policies,
             "precedents": precedents,
         }
+
+    # ============================================
+    # TIB READ-ONLY DEEP CANDIDATE SUBGRAPH RETRIEVAL
+    # ============================================
+
+    def resolve_tib_preview_anchors(
+        self,
+        query: str,
+        entity_id: Optional[str] = None,
+        limit: int = 4,
+    ) -> list[str]:
+        """Resolve starting entity/decision/policy IDs for TIB preview & benchmarks (read-only)."""
+        if entity_id and entity_id.strip():
+            return [entity_id.strip()]
+
+        import re
+
+        tokens = [
+            t.strip().lower()
+            for t in re.findall(r"[a-zA-Z0-9_-]{3,}", query or "")
+            if t.lower()
+            not in {
+                "the", "and", "for", "with", "what", "should", "could", "would",
+                "about", "approve", "reject", "check", "find", "loan", "inr",
+                "decision", "decisions", "past", "records", "policies", "policy",
+            }
+        ]
+        anchors: list[str] = []
+        with self.driver.session(database=self.database) as session:
+            if tokens:
+                res = session.run(
+                    """
+                    MATCH (n)
+                    WHERE any(t IN $tokens WHERE
+                        toLower(coalesce(n.name, '')) CONTAINS t OR
+                        toLower(coalesce(n.id, '')) = t OR
+                        toLower(coalesce(n.account_number, '')) CONTAINS t OR
+                        toLower(coalesce(n.email, '')) CONTAINS t OR
+                        toLower(coalesce(n.reasoning_summary, '')) CONTAINS t OR
+                        toLower(coalesce(n.category, '')) = t
+                    )
+                    WITH n,
+                         CASE
+                             WHEN 'Person' IN labels(n) THEN 0
+                             WHEN 'Decision' IN labels(n) THEN 1
+                             WHEN 'Account' IN labels(n) THEN 2
+                             WHEN 'Policy' IN labels(n) THEN 3
+                             ELSE 4
+                         END AS prio
+                    RETURN DISTINCT coalesce(n.id, elementId(n)) AS aid, prio
+                    ORDER BY prio ASC
+                    LIMIT $limit
+                    """,
+                    {"tokens": tokens[:8], "limit": limit},
+                )
+                anchors = [str(r["aid"]) for r in res if r["aid"]]
+
+            if not anchors:
+                fallback_res = session.run(
+                    """
+                    MATCH (d:Decision)
+                    RETURN coalesce(d.id, elementId(d)) AS aid
+                    ORDER BY d.decision_timestamp DESC
+                    LIMIT $limit
+                    """,
+                    {"limit": limit},
+                )
+                anchors = [str(r["aid"]) for r in fallback_res if r["aid"]]
+        return anchors
+
+    def get_candidate_subgraph_for_entities(
+        self,
+        ids: Optional[list[str]] = None,
+        names: Optional[list[str]] = None,
+        emails: Optional[list[str]] = None,
+        account_numbers: Optional[list[str]] = None,
+        transaction_ids: Optional[list[str]] = None,
+        depth: int = 2,
+        primary_limit: int = 25,
+        total_limit: int = 110,
+    ) -> tuple[GraphData, dict[str, dict[str, list[float]]], list[str]]:
+        """
+        Read-only multi-hop candidate subgraph acquisition for TIB compression.
+        Returns (GraphData without vectors, server-side node_embeddings lookup, anchor element IDs).
+        """
+        ids = [str(v) for v in (ids or []) if v]
+        names = [str(v) for v in (names or []) if v]
+        emails = [str(v) for v in (emails or []) if v]
+        account_numbers = [str(v) for v in (account_numbers or []) if v]
+        transaction_ids = [str(v) for v in (transaction_ids or []) if v]
+
+        if not (ids or names or emails or account_numbers or transaction_ids):
+            return GraphData(nodes=[], relationships=[]), {}, []
+
+        depth = max(1, min(int(depth), 3))
+        total_limit = max(10, min(int(total_limit), 200))
+
+        with self.driver.session(database=self.database) as session:
+            primary_result = session.run(
+                """
+                MATCH (n)
+                WHERE (size($ids) > 0 AND (n.id IN $ids OR elementId(n) IN $ids))
+                   OR (size($names) > 0 AND n.name IN $names)
+                   OR (size($emails) > 0 AND n.email IN $emails)
+                   OR (size($account_numbers) > 0 AND n.account_number IN $account_numbers)
+                   OR (size($transaction_ids) > 0 AND n.transaction_id IN $transaction_ids)
+                RETURN DISTINCT n
+                LIMIT $primary_limit
+                """,
+                {
+                    "ids": ids,
+                    "names": names,
+                    "emails": emails,
+                    "account_numbers": account_numbers,
+                    "transaction_ids": transaction_ids,
+                    "primary_limit": primary_limit,
+                },
+            )
+            primary_nodes = [r["n"] for r in primary_result if r["n"] is not None]
+            if not primary_nodes:
+                return GraphData(nodes=[], relationships=[]), {}, []
+
+            node_map = {n.element_id: n for n in primary_nodes}
+            anchor_eids = [str(n.element_id) for n in primary_nodes]
+            frontier_eids = list(anchor_eids)
+
+            # BFS frontier expansion in Cypher up to `depth` hops within candidate budget
+            for hop in range(depth):
+                remaining = total_limit - len(node_map)
+                if remaining <= 0 or not frontier_eids:
+                    break
+                hop_res = session.run(
+                    """
+                    UNWIND $frontier AS eid
+                    MATCH (n) WHERE elementId(n) = eid
+                    OPTIONAL MATCH (n)-[r]-(m)
+                    WHERE m IS NOT NULL AND NOT (elementId(m) IN $seen)
+                      AND NOT type(r) IN ['HAS_SIMILAR_FACTORS', 'BELONGS_TO_DECISION_COMMUNITY', 'BELONGS_TO_ACCOUNT_COMMUNITY', 'SHARES_HIGH_PERCENTAGE_OF_TRANSACTIONS_WITH']
+                    RETURN DISTINCT m
+                    LIMIT $cap
+                    """,
+                    {
+                        "frontier": frontier_eids,
+                        "seen": list(node_map.keys()),
+                        "cap": remaining,
+                    },
+                )
+                next_frontier: list[str] = []
+                for rec in hop_res:
+                    nbr = rec["m"]
+                    if nbr is not None and nbr.element_id not in node_map and len(node_map) < total_limit:
+                        node_map[nbr.element_id] = nbr
+                        next_frontier.append(nbr.element_id)
+                frontier_eids = next_frontier
+
+            # Fetch all valid relationships induced across collected candidate nodes
+            all_eids = list(node_map.keys())
+            rel_res = session.run(
+                """
+                MATCH (a)-[r]->(b)
+                WHERE elementId(a) IN $eids AND elementId(b) IN $eids
+                  AND NOT type(r) IN ['HAS_SIMILAR_FACTORS', 'BELONGS_TO_DECISION_COMMUNITY', 'BELONGS_TO_ACCOUNT_COMMUNITY', 'SHARES_HIGH_PERCENTAGE_OF_TRANSACTIONS_WITH']
+                RETURN DISTINCT r
+                """,
+                {"eids": all_eids},
+            )
+
+            rel_map = {}
+            for rec in rel_res:
+                rel = rec["r"]
+                if rel is not None:
+                    rel_map[rel.element_id] = rel
+
+            node_embeddings: dict[str, dict[str, list[float]]] = {}
+            graph_nodes: list[GraphNode] = []
+            for raw_node in node_map.values():
+                raw_dict = dict(raw_node)
+                eid = str(raw_node.element_id)
+                domain_id = str(raw_dict.get("id") or "")
+
+                sem_emb = (
+                    raw_dict.get("reasoning_embedding")
+                    or raw_dict.get("description_embedding")
+                    or raw_dict.get("embedding")
+                )
+                str_emb = (
+                    raw_dict.get("fastrp_embedding")
+                    or raw_dict.get("fast_rp_embedding")
+                )
+                emb_payload: dict[str, list[float]] = {}
+                if isinstance(sem_emb, (list, tuple)) and len(sem_emb) > 0:
+                    emb_payload["semantic"] = [float(x) for x in sem_emb]
+                if isinstance(str_emb, (list, tuple)) and len(str_emb) > 0:
+                    emb_payload["structural"] = [float(x) for x in str_emb]
+                if emb_payload:
+                    node_embeddings[eid] = emb_payload
+                    if domain_id:
+                        node_embeddings[domain_id] = emb_payload
+
+                graph_nodes.append(
+                    GraphNode(
+                        id=eid,
+                        labels=list(raw_node.labels),
+                        properties=convert_node_properties(raw_dict),
+                    )
+                )
+
+            node_id_set = {gn.id for gn in graph_nodes}
+            graph_rels = [
+                GraphRelationship(
+                    id=str(rel.element_id),
+                    type=rel.type,
+                    start_node_id=str(rel.start_node.element_id),
+                    end_node_id=str(rel.end_node.element_id),
+                    properties=convert_node_properties(dict(rel)),
+                )
+                for rel in rel_map.values()
+                if str(rel.start_node.element_id) in node_id_set
+                and str(rel.end_node.element_id) in node_id_set
+            ]
+
+            return GraphData(nodes=graph_nodes, relationships=graph_rels), node_embeddings, anchor_eids
 
 
 # Singleton instance
